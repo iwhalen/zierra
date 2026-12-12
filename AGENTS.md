@@ -8,6 +8,8 @@ IMPORTANT: Do not give a full implementation of anything unless explicitly asked
 
 IMPORTANT: If editing, directly patch files and get user approval for edits.
 
+When writing unit tests, write based on how the functionality _should_ work. Not how it is currently implemented. Leave failing unit tests to be updated by the user.
+
 When possible, point to an exercise in ./ziglings that will help with implementing a particular step. 
 
 ## Reference material
