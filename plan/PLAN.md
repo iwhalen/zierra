@@ -666,7 +666,7 @@ flip one uniformly chosen opcode bit, otherwise draw a replacement uniformly fro
 
   Done when: `zig build test` passes and simulation behavior is unchanged.
 
-- [ ] **M3. Background (cosmic) mutation.** Goal: after every executed instruction, a cosmic ray may rewrite one random soup cell.
+- [x] **M3. Background (cosmic) mutation.** Goal: after every executed instruction, a cosmic ray may rewrite one random soup cell.
 
   Do:
   1. Add a helper in `mutation.zig` that performs one cosmic trial on a soup memory

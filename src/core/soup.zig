@@ -43,6 +43,10 @@ pub fn Soup(comptime size: u16) type {
         }
 
         pub fn allocate(self: *Self, request_size: u16, requester: u16) SoupError!Allocation {
+            if (request_size == 0 or request_size > self.len) {
+                return SoupError.InvalidAllocation;
+            }
+
             var run_start: u16 = 0;
             var run_len: u16 = 0;
 
@@ -72,7 +76,7 @@ pub fn Soup(comptime size: u16) type {
         }
 
         pub fn free(self: *Self, allocation: Allocation) SoupError!void {
-            if (allocation.start >= self.memory.len or allocation.len <= 0) {
+            if (allocation.start +| allocation.len > self.memory.len or allocation.len <= 0) {
                 return SoupError.InvalidAllocation;
             }
 
@@ -82,7 +86,7 @@ pub fn Soup(comptime size: u16) type {
         }
 
         pub fn inoculate(self: *Self, code: []const Instruction, address: u16, requester: u16) SoupError!Allocation {
-            if (code.len > self.memory.len) {
+            if (address +| code.len > self.memory.len or code.len == 0) {
                 return SoupError.InvalidAllocation;
             }
 
@@ -174,4 +178,118 @@ test "inoculate" {
     try testing.expectEqual(3, allocation.len);
 
     try testing.expectEqualSlices(Instruction, &[_]Instruction{ .nop_0, .nop_0, .divide, .jmp, .nop_0 }, &soup.memory);
+}
+
+/// Asserts that a rejected call left the soup exactly as `before`.
+fn expectSoupUnchanged(before: anytype, after: anytype) !void {
+    try testing.expectEqualSlices(Instruction, &before.memory, &after.memory);
+    try testing.expectEqualSlices(?u16, &before.owner, &after.owner);
+}
+
+test "allocate rejects zero and oversized requests without scanning" {
+    var soup = Soup(5){};
+    soup.owner[0] = 0x123;
+    const before = soup;
+
+    try testing.expectError(SoupError.InvalidAllocation, soup.allocate(0, 0x777));
+    try expectSoupUnchanged(before, soup);
+
+    try testing.expectError(SoupError.InvalidAllocation, soup.allocate(6, 0x777));
+    try expectSoupUnchanged(before, soup);
+}
+
+test "allocate accepts a request occupying the entire soup" {
+    var soup = Soup(5){};
+
+    const allocation = try soup.allocate(5, 0x777);
+
+    try testing.expectEqual(Allocation{ .start = 0, .len = 5 }, allocation);
+    try testing.expectEqualSlices(?u16, &[_]?u16{ 0x777, 0x777, 0x777, 0x777, 0x777 }, &soup.owner);
+}
+
+test "allocate reports fragmented free space as NoFreeSoup" {
+    var soup = Soup(5){};
+    soup.owner[2] = 0x123;
+    const before = soup;
+
+    // Four cells are free in total, but the longest run is two.
+    try testing.expectError(SoupError.NoFreeSoup, soup.allocate(3, 0x777));
+    try expectSoupUnchanged(before, soup);
+}
+
+test "free accepts a range ending at the last cell" {
+    var soup = Soup(5){};
+    soup.owner = .{ null, null, 0x777, 0x777, 0x777 };
+
+    try soup.free(.{ .start = 2, .len = 3 });
+
+    try testing.expectEqualSlices(?u16, &[_]?u16{ null, null, null, null, null }, &soup.owner);
+}
+
+test "free accepts the entire soup" {
+    var soup = Soup(5){};
+    soup.owner = .{0x777} ** 5;
+
+    try soup.free(.{ .start = 0, .len = 5 });
+
+    try testing.expectEqualSlices(?u16, &[_]?u16{ null, null, null, null, null }, &soup.owner);
+}
+
+test "free rejects invalid ranges and leaves owners unchanged" {
+    const invalid = [_]Allocation{
+        .{ .start = 1, .len = 0 }, // empty
+        .{ .start = 5, .len = 1 }, // start equal to soup size
+        .{ .start = 3, .len = 3 }, // one cell past the end
+        .{ .start = 0xffff, .len = 0xffff }, // would overflow u16 arithmetic
+    };
+
+    for (invalid) |allocation| {
+        var soup = Soup(5){};
+        soup.owner = .{0x777} ** 5;
+        const before = soup;
+
+        try testing.expectError(SoupError.InvalidAllocation, soup.free(allocation));
+        try expectSoupUnchanged(before, soup);
+    }
+}
+
+test "inoculate accepts code ending at the last cell" {
+    const code = [_]Instruction{ .inc_a, .divide };
+    var soup = Soup(5){};
+
+    const allocation = try soup.inoculate(&code, 3, 0x777);
+
+    try testing.expectEqual(Allocation{ .start = 3, .len = 2 }, allocation);
+    try testing.expectEqualSlices(Instruction, &[_]Instruction{ .nop_0, .nop_0, .nop_0, .inc_a, .divide }, &soup.memory);
+    try testing.expectEqualSlices(?u16, &[_]?u16{ null, null, null, 0x777, 0x777 }, &soup.owner);
+}
+
+test "inoculate rejects invalid ranges and leaves the soup unchanged" {
+    const two = [_]Instruction{ .inc_a, .divide };
+    const six = [_]Instruction{.inc_a} ** 6;
+    const cases = [_]struct { code: []const Instruction, address: u16 }{
+        .{ .code = &.{}, .address = 0 }, // empty code
+        .{ .code = &two, .address = 5 }, // start equal to soup size
+        .{ .code = &two, .address = 4 }, // one cell past the end
+        .{ .code = &six, .address = 0 }, // longer than the soup
+        .{ .code = &two, .address = 0xffff }, // would overflow u16 arithmetic
+    };
+
+    for (cases) |case| {
+        var soup = Soup(5){};
+        const before = soup;
+
+        try testing.expectError(SoupError.InvalidAllocation, soup.inoculate(case.code, case.address, 0x777));
+        try expectSoupUnchanged(before, soup);
+    }
+}
+
+test "inoculate onto owned memory fails without partial writes" {
+    const code = [_]Instruction{ .inc_a, .inc_b, .divide };
+    var soup = Soup(5){};
+    soup.owner[3] = 0x123;
+    const before = soup;
+
+    try testing.expectError(SoupError.PermissionError, soup.inoculate(&code, 1, 0x777));
+    try expectSoupUnchanged(before, soup);
 }

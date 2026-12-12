@@ -10,6 +10,7 @@ const Config = struct {
     comptime display_enabled: bool = config_raw.display_enabled,
     comptime reaper_threshold: f32 = config_raw.reaper_threshold,
     comptime cosmic_rate: u32 = config_raw.cosmic_rate,
+    comptime mutation_bit_flip_fraction: f32 = config_raw.mutation_bit_flip_fraction,
     comptime copy_error_rate: u32 = config_raw.copy_error_rate,
     comptime flaw_rate: f32 = config_raw.flaw_rate,
     comptime slicer_power: f32 = config_raw.slicer_power,
@@ -41,6 +42,10 @@ fn validate() Config {
         @compileError("Slicer power must be finite and non-negative.");
     }
 
+    if (!std.math.isFinite(config.mutation_bit_flip_fraction) or config.mutation_bit_flip_fraction > 1 or config.mutation_bit_flip_fraction < 0) {
+        @compileError("Mutation bit flip fraction must be [0, 1].");
+    }
+
     if (config.copy_error_rate > 0 and config.flaw_rate > 0) {
         const copy_interval: f64 = @floatFromInt(config.copy_error_rate);
         const flaw_multiplier: f64 = config.flaw_rate;
@@ -66,6 +71,7 @@ pub const lineage_enabled: bool = validated.lineage_enabled;
 pub const display_enabled: bool = validated.display_enabled;
 pub const reaper_threshold: f32 = validated.reaper_threshold;
 pub const cosmic_rate: u32 = validated.cosmic_rate;
+pub const mutation_bit_flip_fraction: f32 = validated.mutation_bit_flip_fraction;
 pub const copy_error_rate: u32 = validated.copy_error_rate;
 pub const flaw_rate: f32 = validated.flaw_rate;
 pub const slicer_power: f32 = validated.slicer_power;

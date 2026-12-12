@@ -5,6 +5,7 @@ pub const ancestor_genome = @import("sim/ancestor.zig").ancestor_genome;
 
 test {
     _ = Simulation;
+    _ = @import("sim/mutation.zig");
 }
 
 /// Prints each validated configuration value to stderr for debugging.

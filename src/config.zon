@@ -15,6 +15,8 @@
     .cosmic_rate = 10000,
     // Number of instructions between "copy" mutations (usually 1,000 - 2,500).
     .copy_error_rate = 1000,
+    // Ratio of mutations that should be bit flips.
+    .mutation_bit_flip_fraction = 0.2,
     // Flaw rate multiplier (this number x copy_error_rate).
     .flaw_rate = 1.5,
     // Exponent for time-slice calculation.

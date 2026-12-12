@@ -11,6 +11,8 @@ const Soup = soup_module.Soup;
 const Allocation = soup_module.Allocation;
 const SoupError = soup_module.SoupError;
 const Scheduler = @import("./scheduler.zig").Scheduler;
+const mutation_module = @import("./mutation.zig");
+const cosmic_ray_mutation = mutation_module.cosmic_ray_mutation;
 const wrap_increment = @import("../core/template.zig").wrap_increment;
 
 pub const SimulationError = error{ NoFreeSlots, OrganismIdExhausted, InoculationFailure, PermissionError, InvalidAllocation, InstructionLimitReached };
@@ -38,13 +40,15 @@ pub fn Simulation(comptime config: anytype) type {
         slice_remaining: u64,
         occupied_limit: u16,
 
-        pub fn init(self: *Self) void {
-            var rng = std.Random.Xoshiro256.init(config.rng_seed);
+        rng: std.Random.Xoshiro256,
 
+        pub fn init(self: *Self) void {
+            self.rng = std.Random.Xoshiro256.init(config.rng_seed);
+
+            const random = self.rng.random();
             self.soup = SoupType{};
-            const mask = @as(u64, @typeInfo(Instruction).@"enum".fields.len - 1);
             for (0..self.soup.len) |i| {
-                self.soup.memory[i] = @enumFromInt(rng.next() & mask);
+                self.soup.memory[i] = random.enumValue(Instruction);
             }
 
             self.scheduler = SchedulerType{};
@@ -292,6 +296,10 @@ pub fn Simulation(comptime config: anytype) type {
                 },
             }
 
+            const random = self.rng.random();
+
+            _ = cosmic_ray_mutation(random, &self.soup.memory, config.cosmic_rate, config.mutation_bit_flip_fraction);
+
             self.slice_remaining -= 1;
 
             if (self.slice_remaining == 0) {
@@ -406,6 +414,7 @@ const SimulationTestConfig = struct {
     reaper_threshold: f32 = 0.6,
     slicer_power: f32 = 1,
     cosmic_rate: u32 = 0,
+    mutation_bit_flip_fraction: f32 = 0.2,
     copy_error_rate: u32 = 0,
     flaw_rate: f32 = 0,
     display_enabled: bool = false,
@@ -607,6 +616,181 @@ test "simulation: empty initialization and seeded reproducibility" {
     try std.testing.expectEqual(@as(u16, 9), a.occupied_limit);
     try simulationTestPopulation(&a);
     try std.testing.expectEqualDeep(try simulationTestSnapshot(&a), try simulationTestSnapshot(&b));
+}
+
+test "simulation: equal seeds give equal generator states and matching later draws" {
+    var a: TestSimulation = undefined;
+    var b: TestSimulation = undefined;
+    a.init();
+    b.init();
+    try std.testing.expectEqual(a.rng.s, b.rng.s);
+    for (0..100) |_| {
+        try std.testing.expectEqual(a.rng.random().int(u64), b.rng.random().int(u64));
+    }
+}
+
+test "simulation: generator survives a move of the simulation" {
+    // The generator state lives inside the simulation, so copying the struct
+    // must copy the state, not leave a pointer into the original.
+    var a: TestSimulation = undefined;
+    a.init();
+    var b = a;
+    for (0..100) |_| {
+        try std.testing.expectEqual(a.rng.random().int(u64), b.rng.random().int(u64));
+    }
+}
+
+test "simulation: init seeds from rng_seed and fills the soup with exactly soup_size draws" {
+    var sim: TestSimulation = undefined;
+    sim.init();
+    var expected = std.Random.Xoshiro256.init(simulation_test_config.rng_seed);
+    for (0..simulation_test_config.soup_size) |_| _ = expected.next();
+    try std.testing.expectEqual(expected.s, sim.rng.s);
+}
+
+test "simulation: different seeds give different generator states" {
+    const OtherSimulation = Simulation(SimulationTestConfig{ .rng_seed = simulation_test_config.rng_seed + 1 });
+    var a: TestSimulation = undefined;
+    var b: OtherSimulation = undefined;
+    a.init();
+    b.init();
+    try std.testing.expect(!std.mem.eql(u64, &a.rng.s, &b.rng.s));
+}
+
+test "simulation: disabled cosmic rays leave the soup and generator untouched" {
+    var sim: TestSimulation = undefined;
+    sim.init();
+    _ = try sim.inoculate(&.{ .nop_0, .nop_0 }, 0);
+    @memset(&sim.soup.memory, .nop_0);
+    const rng_before = sim.rng.s;
+    try std.testing.expectEqual(@as(u64, 50), try sim.run(50));
+    try std.testing.expectEqualSlices(Instruction, &([_]Instruction{.nop_0} ** simulation_test_config.soup_size), &sim.soup.memory);
+    try std.testing.expectEqual(rng_before, sim.rng.s);
+}
+
+test "simulation: an empty population step draws no cosmic ray" {
+    const config = comptime blk: {
+        var config = simulation_test_config;
+        config.cosmic_rate = 1;
+        break :blk config;
+    };
+    var sim: Simulation(config) = undefined;
+    sim.init();
+    const memory_before = sim.soup.memory;
+    const rng_before = sim.rng.s;
+    try std.testing.expect(!try sim.step());
+    try std.testing.expectEqualSlices(Instruction, &memory_before, &sim.soup.memory);
+    try std.testing.expectEqual(rng_before, sim.rng.s);
+}
+
+test "simulation: each step applies exactly the cosmic ray its generator dictates" {
+    // Rate 1 strikes every step; fraction 1 makes every strike a single bit flip.
+    const config = comptime blk: {
+        var config = simulation_test_config;
+        config.cosmic_rate = 1;
+        config.mutation_bit_flip_fraction = 1;
+        break :blk config;
+    };
+    var sim: Simulation(config) = undefined;
+    sim.init();
+    _ = try sim.inoculate(&.{ .nop_0, .nop_0 }, 0);
+    @memset(&sim.soup.memory, .nop_0);
+    for (0..8) |_| {
+        // Replay the step's mutation on copies of the generator and the soup.
+        var expected_rng = sim.rng;
+        var expected_memory = sim.soup.memory;
+        const address = cosmic_ray_mutation(expected_rng.random(), &expected_memory, config.cosmic_rate, config.mutation_bit_flip_fraction).?;
+        const before = sim.soup.memory[address];
+
+        try std.testing.expect(try sim.step());
+
+        try std.testing.expectEqualSlices(Instruction, &expected_memory, &sim.soup.memory);
+        try std.testing.expectEqual(expected_rng.s, sim.rng.s);
+        try std.testing.expectEqual(@as(u8, 1), @popCount(@intFromEnum(before) ^ @intFromEnum(sim.soup.memory[address])));
+    }
+    try simulationTestPopulation(&sim);
+}
+
+test "simulation: cosmic rays are reproducible from equal seeds" {
+    const config = comptime blk: {
+        var config = simulation_test_config;
+        config.cosmic_rate = 2;
+        break :blk config;
+    };
+    var a: Simulation(config) = undefined;
+    var b: Simulation(config) = undefined;
+    a.init();
+    b.init();
+    _ = try a.inoculate(&.{ .nop_0, .nop_0 }, 0);
+    _ = try b.inoculate(&.{ .nop_0, .nop_0 }, 0);
+    try std.testing.expectEqual(try a.run(100), try b.run(100));
+    try std.testing.expectEqualSlices(Instruction, &a.soup.memory, &b.soup.memory);
+    try std.testing.expectEqual(a.rng.s, b.rng.s);
+}
+
+test "simulation: cosmic rays never change soup ownership" {
+    // Rate 1 strikes on every step, so any owner write by the cosmic ray would show up.
+    const config = comptime blk: {
+        var config = simulation_test_config;
+        config.cosmic_rate = 1;
+        break :blk config;
+    };
+    var sim: Simulation(config) = undefined;
+    sim.init();
+    _ = try sim.inoculate(&.{ .inc_a, .inc_b, .nop_0 }, 0);
+    _ = try sim.inoculate(&.{ .nop_1, .nop_1 }, 8);
+
+    var strict_checks: usize = 0;
+    for (0..500) |_| {
+        const creature = sim.scheduler.current_creature() orelse break;
+        const executed = sim.soup.memory[creature.cpu.ip];
+        const owners_before = sim.soup.owner;
+        const free_before = sim.free_slots.items.len;
+
+        if (!try sim.step()) break;
+
+        // Owners must always mirror the live creatures' allocations exactly.
+        try simulationTestPopulation(&sim);
+
+        // Only allocation, division, and reaping may change ownership. Any other
+        // step, cosmic ray included, must leave every owner as it was.
+        if (executed != .mal and executed != .divide and sim.free_slots.items.len == free_before) {
+            try std.testing.expectEqualSlices(?u16, &owners_before, &sim.soup.owner);
+            strict_checks += 1;
+        }
+    }
+    // Make sure the strict comparison was actually exercised.
+    try std.testing.expect(strict_checks > 0);
+}
+
+test "simulation: split run budgets match one run with cosmic rays enabled" {
+    const config = comptime blk: {
+        var config = simulation_test_config;
+        config.cosmic_rate = 1;
+        config.reaper_threshold = 0.5;
+        break :blk config;
+    };
+    const total: u64 = 60;
+    for ([_]u64{ 0, 1, 7, 30, 59, 60 }) |first| {
+        var a: Simulation(config) = undefined;
+        var b: Simulation(config) = undefined;
+        a.init();
+        b.init();
+        for ([_]*Simulation(config){ &a, &b }) |sim| {
+            _ = try sim.inoculate(&.{ .inc_a, .inc_b, .nop_0 }, 0);
+            _ = try sim.inoculate(&.{ .nop_1, .nop_1 }, 8);
+        }
+
+        const whole = try a.run(total);
+        const head = try b.run(first);
+        const tail = try b.run(total - first);
+
+        try std.testing.expectEqual(whole, head + tail);
+        try std.testing.expectEqualDeep(try simulationTestSnapshot(&a), try simulationTestSnapshot(&b));
+        try std.testing.expectEqual(a.rng.s, b.rng.s);
+        try simulationTestPopulation(&a);
+        try simulationTestPopulation(&b);
+    }
 }
 
 test "simulation: inoculation initializes live fields and queues with ascending slots" {
@@ -1239,6 +1423,7 @@ test "simulation: ancestor self examination and two generations reproduce withou
         .reaper_threshold = @as(f32, 0.9),
         .slicer_power = @as(f32, 1),
         .cosmic_rate = @as(u32, 0),
+        .mutation_bit_flip_fraction = @as(f32, 0.2),
         .copy_error_rate = @as(u32, 0),
         .flaw_rate = @as(f32, 0),
         .display_enabled = false,
