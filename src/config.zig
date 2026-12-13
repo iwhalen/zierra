@@ -46,20 +46,27 @@ fn validate() Config {
         @compileError("Mutation bit flip fraction must be [0, 1].");
     }
 
-    if (config.copy_error_rate > 0 and config.flaw_rate > 0) {
-        const copy_interval: f64 = @floatFromInt(config.copy_error_rate);
-        const flaw_multiplier: f64 = config.flaw_rate;
-        const interval = @max(1, @ceil(copy_interval * flaw_multiplier));
-
-        if (!std.math.isFinite(interval)) {
-            @compileError("copy_error_rate * flaw_rate must be finite.");
-        }
-
-        if (interval > std.math.maxInt(u32)) {
-            @compileError("copy_error_rate * flaw_rate must fit in u32.");
-        }
-    }
     return config;
+}
+
+pub fn compute_flaw_interval(comptime copy_rate: u32, comptime multiplier: f32) u32 {
+    if (comptime !std.math.isFinite(multiplier) or multiplier < 0) {
+        @compileError("Flaw rate must be finite and non-negative.");
+    }
+
+    if (copy_rate == 0 or multiplier == 0) {
+        return 0;
+    }
+
+    const copy_interval: f64 = @floatFromInt(copy_rate);
+    const flaw_multiplier: f64 = multiplier;
+    const interval = @max(1, @ceil(copy_interval * flaw_multiplier));
+
+    if (comptime interval > std.math.maxInt(u32)) {
+        @compileError("copy_error_rate * flaw_rate must fit in u32.");
+    }
+
+    return @intFromFloat(interval);
 }
 
 const validated = validate();
@@ -78,3 +85,32 @@ pub const slicer_power: f32 = validated.slicer_power;
 pub const snapshot_interval: u64 = validated.snapshot_interval;
 pub const output_dir: []const u8 = validated.output_dir;
 pub const rng_seed: u64 = validated.rng_seed;
+pub const flaw_interval: u32 = compute_flaw_interval(validated.copy_error_rate, validated.flaw_rate);
+
+//
+// AI generated unit tests.
+//
+
+test "flaw interval is disabled when either input is zero" {
+    try std.testing.expectEqual(@as(u32, 0), compute_flaw_interval(0, 1.5));
+    try std.testing.expectEqual(@as(u32, 0), compute_flaw_interval(100, 0));
+    try std.testing.expectEqual(@as(u32, 0), compute_flaw_interval(0, 0));
+}
+
+test "flaw interval multiplies the copy interval and rounds up" {
+    try std.testing.expectEqual(@as(u32, 150), compute_flaw_interval(100, 1.5));
+    try std.testing.expectEqual(@as(u32, 7), compute_flaw_interval(7, 1));
+    try std.testing.expectEqual(@as(u32, 2), compute_flaw_interval(3, 0.5));
+    try std.testing.expectEqual(@as(u32, 250), compute_flaw_interval(1000, 0.25));
+}
+
+test "flaw interval is at least 1 when enabled" {
+    try std.testing.expectEqual(@as(u32, 1), compute_flaw_interval(3, 0.1));
+    try std.testing.expectEqual(@as(u32, 1), compute_flaw_interval(1, 0.5));
+    try std.testing.expectEqual(@as(u32, 1), compute_flaw_interval(1, 1));
+}
+
+test "flaw interval handles the largest copy rate" {
+    const max = std.math.maxInt(u32);
+    try std.testing.expectEqual(@as(u32, max), compute_flaw_interval(max, 1));
+}

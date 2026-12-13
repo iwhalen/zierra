@@ -5,6 +5,7 @@ pub const ancestor_genome = @import("sim/ancestor.zig").ancestor_genome;
 
 test {
     _ = Simulation;
+    _ = config;
     _ = @import("sim/mutation.zig");
 }
 

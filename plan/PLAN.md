@@ -223,6 +223,7 @@ A cached display selection must validate the organism identity when a slot is re
 | `divide` | Payload-free request; simulation must validate and complete division for the executing creature |
 | `error_condition` | Expected VM fault; record one error |
 | `hard_instruction_success` | Apply the scheduler's hard-instruction reward |
+| `copied(address)` | Planned in M4: a successful `mov_iab` wrote the normalized destination `address`; simulation runs copy-error and span bookkeeping |
 
 `CPU.step` fetches an `Instruction`, dispatches through `execute`, and increments the
 creature's executed counter once. Execution handlers own every instruction-pointer
@@ -233,7 +234,10 @@ then consumes one unit of `slice_remaining`. At slice end it advances the slicer
 reaps while `occupied_cells > occupied_limit`. A failed allocation or division uses
 the same error-accounting path as a CPU fault, exactly once.
 
-Phase 4 adds cosmic mutation after outcome handling and before slice-end work;
+Phase 4 adds copy errors inside outcome handling (the `copied` branch), then cosmic
+mutation after outcome handling and before slice-end work. Within one step, random
+draws happen in this order: flaw draws during the CPU step (M5), the copy trial, then
+the cosmic trial;
 observations in later phases see the completed instruction and any resulting reaping.
 Births during execution use the updated instruction time. Inoculation uses the current
 time, which is zero for the initial ancestor.
@@ -301,7 +305,7 @@ Thus `flaw_rate = 1.5` is a multiplier, not a 2/3 probability per instruction.
 
 The final rate model follows [Tierra's generation-relative controls](../reference/Tierra/tierra/bookeep.c):
 background rates account for population generation time and the chance of hitting a
-creature; copy rates scale with average genome size and ploidy; flaw rates scale with
+creature; copy rates scale with average genome size; flaw rates scale with
 instructions per replication and are independent of copy rates. Use Tierra's startup
 estimates, periodic recalculation, and randomized countdowns for these three clocks.
 Give each birth operator its own repeat-until-miss rate. Zero disables its operator
@@ -430,8 +434,9 @@ Goal: run one creature deterministically, without lifecycle creation or mutation
 #### CPU Execution (`src/core/cpu.zig`)
 
 Arithmetic/register operations, stack operations, conditional skips, jumps/calls/returns,
-addressing, copying, and lifecycle requests are implemented and tested. Mutation hooks
-are future work in Phase 4.
+addressing, copying, and lifecycle requests are implemented and tested. Phase 4 adds a
+`copied` outcome (M4) and a flaw source parameter (M5); the CPU never holds the
+simulation's generator.
 
 ```text
 CPU.step:
@@ -593,7 +598,7 @@ Useful Ziglings:
 
 Goal: extend the deterministic core with mutation, then genotype tracking/statistics,
 then ordered organism events. Work in this order: Mutation 4A (M1–M5), Mutation 4B
-(M6–M9), Genebank, Lineage, then Mutation Parity 4C (M10–M12), which needs genebank
+(M6–M9), Genebank, Lineage, then Mutation Parity 4C (M10–M11), which needs genebank
 statistics. Module paths other than `src/sim/mutation.zig` are proposed additions.
 
 #### Mutation (`src/sim/mutation.zig`)
@@ -704,43 +709,66 @@ flip one uniformly chosen opcode bit, otherwise draw a replacement uniformly fro
 
   Done when: `zig build run` completes with the production `cosmic_rate`.
 
-- [ ] **M4. Copy errors.** Goal: a successful `mov_iab` may mutate the instruction it
+- [x] **M4. Copy errors.** Goal: a successful `mov_iab` may mutate the instruction it
   just wrote.
 
-  The CPU must not import the simulation, so the simulation passes the CPU a
-  "mutator": another `anytype` argument, like `soup` and `creature`. The mutator decides
-  whether to mutate; the CPU only reports that a copy happened.
+  The CPU reports a successful copy and its destination through `ExecResult`, as it
+  already does for `mal_request` and `divide`. The simulation decides whether to
+  mutate. `CPU.step` and `execute` take no new arguments, and the CPU draws no
+  randomness. Tierra's `movii` mutates the written cell inside the same instruction;
+  mutating it when the simulation handles the outcome is equivalent, because nothing
+  reads the soup between the CPU returning and that handling.
 
   Do:
-  1. Add `mutator: anytype` to `CPU.step` and `CPU.execute`, and pass it to `mov_iab`.
-  2. In `mov_iab`, after a successful write to destination `d` (normalized `ax`), call
-     the mutator's copy hook exactly once. Do not call it when the write is denied.
-  3. Also in `mov_iab`, treat a self-copy (normalized `ax == bx`) as a fault, exactly
-     like a denied write. Tierra's `movii` does the same.
-  4. In CPU tests, add a no-op mutator and use it in `run_opcode` and the other helpers.
-     Add a test mutator that counts calls and can force a mutation.
-  5. In the simulation, add an adapter that implements the copy hook using the
-     simulation's `rng`: if `copy_error_rate` is 0, do nothing and draw nothing. Otherwise run one
-     trial (hit when a uniform draw in `0..rate-1` is 0); on a hit, choose a point
-     mutation and apply it to `soup[d]`.
+  1. **Self-copy fault (its own commit; no mutation involved).** In `mov_iab`, treat a
+     self-copy (normalized `ax == bx`) as a fault, exactly like a denied write. Tierra's
+     `movii` does the same. The ancestor never copies onto its own source, so
+     replication is unchanged.
+  2. **`copied` outcome.** Add a `copied: u16` variant to `ExecResult`. Its payload is the
+     normalized destination `d`. After a successful write, `mov_iab` returns `copied(d)`
+     instead of `none`; failures still return `error_condition`. Update the existing
+     `mov_iab` tests that expect `none`.
+  3. **Copy-error helper** in `mutation.zig`, mirroring the cosmic helper. If `rate` is
+     0, it returns false without drawing. Otherwise:
+
+     ```text
+     if uniform draw in 0..rate-1 is not 0: return false     # miss
+     mutation = choose_point_mutation(random, bit_flip_fraction)
+     memory[address] = point_mutation(mutation, memory[address])
+     return true
+     ```
+
+     Keep this draw order (trial, then mutation).
+  4. **Simulation.** In `Simulation.step`, handle `copied(d)` in the outcome `switch`
+     by calling the helper with `self.rng.random()` and `config.copy_error_rate`. The
+     copy trial therefore draws before the same step's cosmic trial.
 
   In/Out:
 
   | Item | Inputs | Output / effect |
   | --- | --- | --- |
-  | `CPU.step` / `execute` | existing args plus `mutator: anytype` | `ExecResult`, unchanged meaning |
-  | mutator copy hook | soup, destination address `d` | nothing returned; may rewrite `soup[d]` only |
-  | simulation adapter | simulation `rng`, `copy_error_rate`, `bit_flip_fraction` | implements the hook; draws only when the rate is nonzero |
+  | `ExecResult.copied` | none (variant, payload `u16`) | normalized destination of a successful `mov_iab` |
+  | `mov_iab` | existing args | `copied(d)` on success; `error_condition` on denied write or self-copy |
+  | copy-error helper | `memory: []Instruction`, `address: u16`, `std.Random`, `rate: u32`, `bit_flip_fraction: f32` | `bool` hit; changes at most `memory[address]` |
+  | `Simulation.step` | `*Self` | signature unchanged; one copy trial per successful copy |
 
   Test:
-  - A forced mutation changes only the destination cell; the source is unchanged.
-  - Denied copies and self-copies set `fl`, return `error_condition`, do not increment
-    the copy counter, and never call the hook.
-  - `ax` and `bx` are unchanged in every case.
+  - CPU: a successful copy returns `copied` with the normalized destination, including
+    when `ax` is beyond the soup length.
+  - CPU: denied copies and self-copies set `fl`, return `error_condition`, and do not
+    increment the copy counter. `ax` and `bx` are unchanged in every case.
+  - Helper: rate 0 draws nothing and changes nothing; rate 1 always hits and changes only
+    the given address.
+  - Simulation with `copy_error_rate = 1`: after a copy step, only the destination cell
+    can differ from the source; the source cell is unchanged.
+  - A faulting copy draws no copy trial (compare the generator with a copy of it that
+    performed only the cosmic trial).
   - With `copy_error_rate = 0`, ancestor replication is unchanged.
+  - Same seed gives the same soup, and `run(A + B)` equals `run(A)` then `run(B)`, with
+    copy errors enabled.
 
-  Done when: production runs produce copy mutations and `cpu.zig` still has no
-  simulation import.
+  Done when: production runs produce copy mutations, and `cpu.zig` has no simulation
+  import and draws no randomness.
 
 - [ ] **M5. Execution flaws (initial set).** Goal: some arithmetic and bit instructions
   occasionally produce a result that is off by one.
@@ -749,14 +777,29 @@ flip one uniformly chosen opcode bit, otherwise draw a replacement uniformly fro
   `max(1, ceil(copy_error_rate * flaw_rate))`, or 0 (disabled) when either input is 0.
   Compute it once at compile time as a `u32`.
 
+  Unlike copy errors, a flaw changes what an instruction computes, so it cannot be
+  applied after the CPU returns. This is the one place the CPU receives an injected
+  dependency: effects that happen after an instruction are reported out through
+  `ExecResult` (M4), and effects that change its result are passed in. The CPU still
+  never holds the generator; it only asks the flaw source for a deviation.
+
   Do:
-  1. Add a flaw hook to the mutator that returns a deviation. If the interval is 0, it
-     returns 0 without drawing. Otherwise it runs one trial on the simulation's `rng` (hit when
+  1. Add `flaw_source: anytype` to `CPU.step` and `CPU.execute`, like `soup` and
+     `creature`. It provides one operation that returns a deviation.
+  2. In the simulation, implement the flaw source with the simulation's `rng`. If the
+     interval is 0, it returns 0 without drawing. Otherwise it runs one trial (hit when
      a uniform draw in `0..interval-1` is 0); on a hit, it returns −1 or +1 with equal
-     probability, and on a miss it returns 0.
-  2. In `execute`, ask for a deviation only for the instructions below, and pass it to
-     their handlers. The handlers then stay pure and easy to test with fixed deviations.
-     These rules follow Tierra:
+     probability, and on a miss it returns 0. These draws happen during the CPU step,
+     before the same step's copy and cosmic trials.
+  3. In CPU tests, add a flaw source that always returns 0 and use it in `run_opcode`
+     and the other helpers. Add a test source that counts calls and returns a fixed
+     deviation; handler tests use it to force −1, 0, or +1.
+  4. In `execute`, pass `flaw_source` itself to the handlers of the instructions below;
+     `execute` never asks for a deviation. Each handler asks the source at the point
+     where Tierra calls `flaw()`. This keeps one pattern for M11, where one instruction
+     can have several checks, and the handler decides how many draws it needs. Handlers
+     stay deterministic under a fixed test source. Handlers not listed do not take a
+     flaw source. These rules follow Tierra:
 
      | Instruction | Effect with deviation `dev` |
      | --- | --- |
@@ -770,22 +813,27 @@ flip one uniformly chosen opcode bit, otherwise draw a replacement uniformly fro
 
   | Item | Inputs | Output / effect |
   | --- | --- | --- |
-  | mutator flaw hook | none (uses the simulation's `rng`) | deviation (−1, 0, or +1; for example an `i2`) |
+  | `CPU.step` / `execute` | existing args plus `flaw_source: anytype` | `ExecResult`, unchanged meaning |
+  | flaw source | none (simulation version uses its `rng`) | deviation (−1, 0, or +1; for example an `i2`) |
   | flaw interval | `copy_error_rate`, `flaw_rate` (compile time) | `u32`; 0 means disabled |
-  | listed handlers | existing args plus the deviation | same `ExecResult` and IP movement as before |
+  | listed handlers | existing args plus `flaw_source: anytype` | same `ExecResult` and IP movement as before; asks the source for a deviation once |
 
   Test:
-  - Each listed instruction with a fixed deviation of −1, 0, and +1, including
+  - Each listed instruction with a fixed-deviation source of −1, 0, and +1, including
     wrapping at 0 and 65535.
   - IP and `fl` behave exactly as for the unflawed instruction.
-  - Instructions not in the table never call the flaw hook (use a counting mutator).
+  - Each listed instruction asks the flaw source exactly once per execution (use a
+    counting source).
+  - Instructions not in the table never call the flaw source (use a counting source).
+  - With an interval of 0, a full step draws nothing for flaws.
 
   Done when: checkpoint 4A runs headless with all three production rates active.
 
 Learning checkpoint: explain why `mutation.zig` takes a `std.Random` rather than owning
 the simulation, and why the simulation stores its generator and calls `.random()` at
 each draw instead of storing a `std.Random` value. Explain why enabling copy errors
-changes where later cosmic rays land, even with the same seed.
+changes where later cosmic rays land, even with the same seed. Explain why copy errors
+are reported out through `ExecResult` while flaws are passed into the CPU.
 
 **Checkpoint 4B: birth operators** ([Tierra genetic operators](../reference/Tierra/tierra/operator.c)).
 Birth operators edit a daughter's genome during `divide`, before she becomes a
@@ -807,8 +855,8 @@ a loop that draws those choices and calls it.
   1. Add `daughter_span` to `Creature`: an optional inclusive range of offsets into
      `daughter_alloc` (Tierra's `MovOffMin`/`MovOffMax`).
   2. After each successful `mov_iab` whose destination is inside the daughter, widen the
-     span to include that offset. The simulation's copy adapter from M4 knows the
-     destination, so it can do this.
+     span to include that offset. Do this in the simulation's `copied(d)` branch from
+     M4, which already has the destination.
   3. Reset the span to null on allocation, death, and birth.
   4. Add `genetic_region` to `Creature`: an absolute range inside `mother_alloc`
      (Tierra's `mg`). At birth, the child's region is the committed span. An inoculated
@@ -820,7 +868,7 @@ a loop that draws those choices and calls it.
   | --- | --- | --- |
   | `daughter_span` field | none | `?{first, last: u16}`, offsets into `daughter_alloc` |
   | `genetic_region` field | none | `Allocation`, absolute and inside `mother_alloc` |
-  | copy adapter | destination address of a successful copy | may widen `daughter_span` |
+  | `copied(d)` branch in `Simulation.step` | destination address of a successful copy | may widen `daughter_span` |
 
   No function signatures change.
 
@@ -975,14 +1023,10 @@ output makes its effect observable.
 - [ ] **M11. Flaw audit.** Add flaw checks to the remaining instructions, following
   each `flaw()` call in [instruct.c](../reference/Tierra/tierra/instruct.c): register
   moves and `zero`, push/pop values, template search start addresses, and the `mal`
-  size ([memalloc.c](../reference/Tierra/tierra/memalloc.c)). One instruction can
-  have several checks; apply each where Tierra does, keeping safe wrapping and
+  size ([memalloc.c](../reference/Tierra/tierra/memalloc.c)). Pass `flaw_source` to
+  each of these handlers, as in M5. One instruction can have several checks; the
+  handler asks the source once per check, where Tierra does, keeping safe wrapping and
   bounds/privilege checks.
-- [ ] **M12. Polyploid parity.** Requires a multi-track soup and CPU, which no other
-  phase plans; design that first. Then add random track selection for background
-  mutations, copy errors on the destination track, birth point mutations on the first
-  track, probabilistic source-track switches on copies, and execution-track changes on
-  IP writes and fault retries. None of these occurs in haploid runs.
 
 Exit criterion: forced tests cover each reference mutation operator and a repeatable
 headless run reports consistent genotypes, census, and ordered lineage. Tests must
@@ -1022,7 +1066,7 @@ and error cleanup before adding resumable state.
 - [ ] Define a versioned data-only format with configuration compatibility information.
   Capture at completed instruction boundaries, including boundaries partway through
   a creature's slice.
-- [ ] Preserve all soup instructions, including unowned code and any polyploid tracks;
+- [ ] Preserve all soup instructions, including unowned code;
   ownership; live creature slots, CPU state, allocations, identities, counters, genetic
   regions, in-progress daughter copy spans, and birth metadata.
   Only initialized stack entries are data.
@@ -1197,4 +1241,5 @@ runs, and structural invariants for larger runs.
 | Genebank (planned) | Owned instruction sequences and birth-genotype identity | Stable history despite soup changes and slot reuse |
 | Persistence (planned) | Synchronous buffered output; data-only versioned checkpoints | Explicit ownership, error handling, and deterministic continuation |
 | Display (planned) | Optional C integration, read-only views on the simulation thread | Headless core remains usable without notcurses |
+| Mutation/CPU boundary (planned) | Copy errors via an `ExecResult.copied` outcome handled by the simulation; flaws via a `flaw_source` passed into the CPU | Keeps the CPU pure and all after-instruction randomness in `Simulation.step`; only flaws, which change a result mid-instruction, need injection |
 | Error handling | `ExecResult` for VM outcomes; error unions for direct lifecycle calls and future host failures | Keep simulated faults distinct from infrastructure errors |

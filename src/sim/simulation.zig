@@ -13,6 +13,8 @@ const SoupError = soup_module.SoupError;
 const Scheduler = @import("./scheduler.zig").Scheduler;
 const mutation_module = @import("./mutation.zig");
 const cosmic_ray_mutation = mutation_module.cosmic_ray_mutation;
+const copy_error_mutation = mutation_module.copy_error_mutation;
+const FlawSource = mutation_module.FlawSource;
 const wrap_increment = @import("../core/template.zig").wrap_increment;
 
 pub const SimulationError = error{ NoFreeSlots, OrganismIdExhausted, InoculationFailure, PermissionError, InvalidAllocation, InstructionLimitReached };
@@ -277,7 +279,10 @@ pub fn Simulation(comptime config: anytype) type {
                 self.slice_remaining = slice;
             }
 
-            const result = creature.cpu.step(&self.soup, creature);
+            const random = self.rng.random();
+            var flaw_source = FlawSource{ .random = random, .flaw_interval = config.flaw_interval };
+
+            const result = creature.cpu.step(&self.soup, creature, &flaw_source);
             self.instructions_executed += 1;
 
             switch (result) {
@@ -294,9 +299,10 @@ pub fn Simulation(comptime config: anytype) type {
                 .hard_instruction_success => {
                     self.scheduler.on_hard_success(creature);
                 },
+                .copied => |address| {
+                    _ = copy_error_mutation(random, &self.soup.memory, address, config.copy_error_rate, config.mutation_bit_flip_fraction);
+                },
             }
-
-            const random = self.rng.random();
 
             _ = cosmic_ray_mutation(random, &self.soup.memory, config.cosmic_rate, config.mutation_bit_flip_fraction);
 
@@ -420,8 +426,17 @@ const SimulationTestConfig = struct {
     display_enabled: bool = false,
     lineage_enabled: bool = false,
     snapshot_interval: u64 = 0,
+    flaw_interval: u32 = 0,
 };
 const simulation_test_config: SimulationTestConfig = .{};
+
+// Production derives flaw_interval from copy_error_rate and flaw_rate in config.zig.
+// Test configs set those inputs directly, so derive the interval the same way.
+fn withDerivedFlawInterval(comptime config: SimulationTestConfig) SimulationTestConfig {
+    var derived = config;
+    derived.flaw_interval = @import("../config.zig").compute_flaw_interval(config.copy_error_rate, config.flaw_rate);
+    return derived;
+}
 const TestSimulation = Simulation(simulation_test_config);
 
 fn SimulationTestState(comptime Sim: type) type {
@@ -1215,6 +1230,287 @@ test "simulation: permitted copies count once and denied copies preserve code an
     try simulationTestPopulation(&sim);
 }
 
+test "simulation: a successful copy applies exactly the copy error its generator dictates" {
+    // Rate 1 hits on every copy; fraction 1 makes every hit a single bit flip.
+    const config = comptime blk: {
+        var config = simulation_test_config;
+        config.copy_error_rate = 1;
+        config.mutation_bit_flip_fraction = 1;
+        break :blk config;
+    };
+    var sim: Simulation(config) = undefined;
+    sim.init();
+    const id = try sim.inoculate(&.{ .mov_iab, .inc_a }, 0);
+    _ = try sim.inoculate(&.{.zero}, 10);
+    const creature = &sim.creatures[id].?;
+    creature.cpu.ax = 1;
+    creature.cpu.bx = 10;
+
+    // Replay the step on copies: the plain copy, then the copy trial at the destination.
+    var expected_rng = sim.rng;
+    var expected_memory = sim.soup.memory;
+    expected_memory[1] = .zero;
+    try std.testing.expect(copy_error_mutation(expected_rng.random(), &expected_memory, 1, config.copy_error_rate, config.mutation_bit_flip_fraction));
+    const owners_before = sim.soup.owner;
+
+    try std.testing.expect(try sim.step());
+
+    try std.testing.expectEqualSlices(Instruction, &expected_memory, &sim.soup.memory);
+    try std.testing.expectEqual(expected_rng.s, sim.rng.s);
+    // Only the destination differs from the source, and the source is untouched.
+    try std.testing.expectEqual(Instruction.zero, sim.soup.memory[10]);
+    try std.testing.expectEqual(@as(u8, 1), @popCount(@intFromEnum(Instruction.zero) ^ @intFromEnum(sim.soup.memory[1])));
+    try std.testing.expectEqualSlices(?u16, &owners_before, &sim.soup.owner);
+    try std.testing.expectEqual(@as(u64, 1), creature.instructions_copied);
+    try std.testing.expectEqual(@as(u8, 0), creature.cpu.fl);
+    try std.testing.expectEqual(@as(u32, 0), creature.errors);
+    try std.testing.expectEqual(@as(u16, 1), creature.cpu.ax);
+    try std.testing.expectEqual(@as(u16, 10), creature.cpu.bx);
+    try simulationTestPopulation(&sim);
+}
+
+test "simulation: the copy trial draws before the same step's cosmic trial" {
+    const config = comptime blk: {
+        var config = simulation_test_config;
+        config.copy_error_rate = 1;
+        config.cosmic_rate = 1;
+        config.mutation_bit_flip_fraction = 0.5;
+        break :blk config;
+    };
+    var sim: Simulation(config) = undefined;
+    sim.init();
+    const id = try sim.inoculate(&.{ .mov_iab, .inc_a }, 0);
+    _ = try sim.inoculate(&.{.zero}, 10);
+    const creature = &sim.creatures[id].?;
+    creature.cpu.ax = 1;
+    creature.cpu.bx = 10;
+
+    // Documented order: copy, copy trial, then cosmic trial, all from one generator.
+    var expected_rng = sim.rng;
+    var expected_memory = sim.soup.memory;
+    expected_memory[1] = .zero;
+    _ = copy_error_mutation(expected_rng.random(), &expected_memory, 1, config.copy_error_rate, config.mutation_bit_flip_fraction);
+    _ = cosmic_ray_mutation(expected_rng.random(), &expected_memory, config.cosmic_rate, config.mutation_bit_flip_fraction);
+
+    try std.testing.expect(try sim.step());
+
+    try std.testing.expectEqualSlices(Instruction, &expected_memory, &sim.soup.memory);
+    try std.testing.expectEqual(expected_rng.s, sim.rng.s);
+    try simulationTestPopulation(&sim);
+}
+
+test "simulation: faulting copies and other instructions draw no copy trial" {
+    // Cosmic rays are off, so any generator movement can only come from a copy trial.
+    const config = comptime blk: {
+        var config = simulation_test_config;
+        config.copy_error_rate = 1;
+        break :blk config;
+    };
+    var sim: Simulation(config) = undefined;
+    sim.init();
+    const id = try sim.inoculate(&.{ .mov_iab, .mov_iab, .inc_a }, 0);
+    _ = try sim.inoculate(&.{.zero}, 10);
+    const creature = &sim.creatures[id].?;
+    const rng_before = sim.rng.s;
+
+    // Self-copy: ax and bx normalize to the same owned cell.
+    creature.cpu.ax = 2 + simulation_test_config.soup_size;
+    creature.cpu.bx = 2;
+    var memory = sim.soup.memory;
+    try std.testing.expect(try sim.step());
+    try std.testing.expectEqualSlices(Instruction, &memory, &sim.soup.memory);
+    try std.testing.expectEqual(rng_before, sim.rng.s);
+    try std.testing.expectEqual(@as(u8, 1), creature.cpu.fl);
+    try std.testing.expectEqual(@as(u32, 1), creature.errors);
+    try std.testing.expectEqual(@as(u64, 0), creature.instructions_copied);
+    try std.testing.expectEqual(@as(u16, 1), creature.cpu.ip);
+
+    // Denied write: the destination belongs to the other creature.
+    creature.cpu.ax = 10;
+    creature.cpu.bx = 0;
+    memory = sim.soup.memory;
+    try std.testing.expect(try sim.step());
+    try std.testing.expectEqualSlices(Instruction, &memory, &sim.soup.memory);
+    try std.testing.expectEqual(rng_before, sim.rng.s);
+    try std.testing.expectEqual(@as(u32, 2), creature.errors);
+    try std.testing.expectEqual(@as(u64, 0), creature.instructions_copied);
+
+    // An instruction that is not a copy never triggers a copy trial.
+    memory = sim.soup.memory;
+    try std.testing.expect(try sim.step());
+    try std.testing.expectEqualSlices(Instruction, &memory, &sim.soup.memory);
+    try std.testing.expectEqual(rng_before, sim.rng.s);
+    try std.testing.expectEqual(@as(u16, 11), creature.cpu.ax);
+    try simulationTestPopulation(&sim);
+}
+
+test "simulation: split run budgets match one run with copy errors enabled" {
+    const config = comptime blk: {
+        var config = simulation_test_config;
+        config.copy_error_rate = 2;
+        config.cosmic_rate = 3;
+        config.reaper_threshold = 0.5;
+        break :blk config;
+    };
+    const total: u64 = 60;
+    for ([_]u64{ 0, 1, 7, 30, 59, 60 }) |first| {
+        var a: Simulation(config) = undefined;
+        var b: Simulation(config) = undefined;
+        a.init();
+        b.init();
+        for ([_]*Simulation(config){ &a, &b }) |sim| {
+            // Both creatures start by repeatedly copying into a cell they own.
+            const copier = try sim.inoculate(&.{ .mov_iab, .mov_iab, .mov_iab, .mov_iab }, 0);
+            const other = try sim.inoculate(&.{ .mov_iab, .mov_iab }, 8);
+            sim.creatures[copier].?.cpu.ax = 3;
+            sim.creatures[copier].?.cpu.bx = 8;
+            sim.creatures[other].?.cpu.ax = 9;
+            sim.creatures[other].?.cpu.bx = 0;
+        }
+
+        const whole = try a.run(total);
+        const head = try b.run(first);
+        const tail = try b.run(total - first);
+
+        try std.testing.expectEqual(whole, head + tail);
+        try std.testing.expectEqualDeep(try simulationTestSnapshot(&a), try simulationTestSnapshot(&b));
+        try std.testing.expectEqual(a.rng.s, b.rng.s);
+        try simulationTestPopulation(&a);
+        try simulationTestPopulation(&b);
+    }
+}
+
+// Every instruction M5 subjects to flaws. From all-zero registers, an unflawed run
+// leaves ax = 1, bx = 1, cx = 2.
+const flaw_test_genome = [_]Instruction{ .inc_a, .inc_b, .inc_c, .dec_c, .sub_ab, .sub_ac, .or1, .shl };
+
+test "simulation: flaws draw nothing when either copy_error_rate or flaw_rate is zero" {
+    const configs = comptime .{
+        blk: {
+            var config = simulation_test_config;
+            config.copy_error_rate = 0;
+            config.flaw_rate = 1.5;
+            break :blk withDerivedFlawInterval(config);
+        },
+        blk: {
+            var config = simulation_test_config;
+            config.copy_error_rate = 5;
+            config.flaw_rate = 0;
+            break :blk withDerivedFlawInterval(config);
+        },
+    };
+    inline for (configs) |config| {
+        var sim: Simulation(config) = undefined;
+        sim.init();
+        const id = try sim.inoculate(&flaw_test_genome, 0);
+        const creature = &sim.creatures[id].?;
+        const rng_before = sim.rng.s;
+
+        for (flaw_test_genome) |_| try std.testing.expect(try sim.step());
+
+        // Copy trials only follow mov_iab and cosmic rays are off, so the generator
+        // can only have moved if a flaw trial ran.
+        try std.testing.expectEqual(rng_before, sim.rng.s);
+        try std.testing.expectEqual(@as(u16, 1), creature.cpu.ax);
+        try std.testing.expectEqual(@as(u16, 1), creature.cpu.bx);
+        try std.testing.expectEqual(@as(u16, 2), creature.cpu.cx);
+        try simulationTestPopulation(&sim);
+    }
+}
+
+test "simulation: an interval of 1 flaws a listed instruction with the generator's deviation" {
+    // copy_error_rate * flaw_rate = 1, so the derived flaw interval is 1.
+    const config = comptime blk: {
+        var config = simulation_test_config;
+        config.copy_error_rate = 1;
+        config.flaw_rate = 1;
+        break :blk withDerivedFlawInterval(config);
+    };
+    var sim: Simulation(config) = undefined;
+    sim.init();
+    const id = try sim.inoculate(&.{ .inc_a, .inc_a }, 0);
+    const creature = &sim.creatures[id].?;
+
+    // Replay the flaw request on a copy of the generator.
+    var expected_rng = sim.rng;
+    var expected_source = FlawSource{ .flaw_interval = 1, .random = expected_rng.random() };
+    const dev = expected_source.deviation();
+    try std.testing.expect(dev != 0);
+    const expected_ax: u16 = if (dev < 0) 0 else 2;
+    const memory_before = sim.soup.memory;
+
+    try std.testing.expect(try sim.step());
+
+    try std.testing.expectEqual(expected_ax, creature.cpu.ax);
+    try std.testing.expectEqual(expected_rng.s, sim.rng.s);
+    try std.testing.expectEqual(@as(u16, 1), creature.cpu.ip);
+    try std.testing.expectEqual(@as(u8, 0), creature.cpu.fl);
+    try std.testing.expectEqual(@as(u32, 0), creature.errors);
+    try std.testing.expectEqualSlices(Instruction, &memory_before, &sim.soup.memory);
+    try simulationTestPopulation(&sim);
+}
+
+test "simulation: the flaw draw happens before the same step's cosmic trial" {
+    const config = comptime blk: {
+        var config = simulation_test_config;
+        config.copy_error_rate = 1;
+        config.flaw_rate = 1;
+        config.cosmic_rate = 1;
+        config.mutation_bit_flip_fraction = 0.5;
+        break :blk withDerivedFlawInterval(config);
+    };
+    var sim: Simulation(config) = undefined;
+    sim.init();
+    const id = try sim.inoculate(&.{ .inc_a, .inc_a }, 0);
+    const creature = &sim.creatures[id].?;
+
+    // Documented order: flaw during the CPU step, then the cosmic trial, from one generator.
+    var expected_rng = sim.rng;
+    var expected_memory = sim.soup.memory;
+    var expected_source = FlawSource{ .flaw_interval = 1, .random = expected_rng.random() };
+    const dev = expected_source.deviation();
+    const expected_ax: u16 = if (dev < 0) 0 else if (dev > 0) 2 else 1;
+    _ = cosmic_ray_mutation(expected_rng.random(), &expected_memory, config.cosmic_rate, config.mutation_bit_flip_fraction);
+
+    try std.testing.expect(try sim.step());
+
+    try std.testing.expectEqual(expected_ax, creature.cpu.ax);
+    try std.testing.expectEqualSlices(Instruction, &expected_memory, &sim.soup.memory);
+    try std.testing.expectEqual(expected_rng.s, sim.rng.s);
+    try simulationTestPopulation(&sim);
+}
+
+test "simulation: split run budgets match one run with flaws enabled" {
+    const config = comptime blk: {
+        var config = simulation_test_config;
+        config.copy_error_rate = 2;
+        config.flaw_rate = 1.5;
+        config.cosmic_rate = 3;
+        config.reaper_threshold = 0.5;
+        break :blk withDerivedFlawInterval(config);
+    };
+    const total: u64 = 60;
+    for ([_]u64{ 0, 1, 7, 30, 59, 60 }) |first| {
+        var a: Simulation(config) = undefined;
+        var b: Simulation(config) = undefined;
+        a.init();
+        b.init();
+        for ([_]*Simulation(config){ &a, &b }) |sim| {
+            _ = try sim.inoculate(&flaw_test_genome, 0);
+        }
+
+        const whole = try a.run(total);
+        const head = try b.run(first);
+        const tail = try b.run(total - first);
+
+        try std.testing.expectEqual(whole, head + tail);
+        try std.testing.expectEqualDeep(try simulationTestSnapshot(&a), try simulationTestSnapshot(&b));
+        try std.testing.expectEqual(a.rng.s, b.rng.s);
+        try simulationTestPopulation(&a);
+        try simulationTestPopulation(&b);
+    }
+}
+
 test "simulation: slice budgets floor fractional powers and saturate huge powers" {
     const cases = .{
         .{ .len = 9, .power = 0.5, .budget = 3 },
@@ -1429,6 +1725,7 @@ test "simulation: ancestor self examination and two generations reproduce withou
         .display_enabled = false,
         .lineage_enabled = false,
         .snapshot_interval = @as(u64, 0),
+        .flaw_interval = @as(u32, 0),
     };
     var sim: Simulation(config) = undefined;
     sim.init();

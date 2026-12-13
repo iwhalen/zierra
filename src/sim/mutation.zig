@@ -52,6 +52,46 @@ pub fn cosmic_ray_mutation(random: std.Random, memory: []Instruction, rate: u32,
     return @intCast(address);
 }
 
+pub fn copy_error_mutation(random: std.Random, memory: []Instruction, address: u16, rate: u32, bit_flip_fraction: f32) bool {
+    if (rate == 0) {
+        return false;
+    }
+
+    const roll = random.uintLessThan(u32, rate);
+
+    if (roll != 0) {
+        return false;
+    }
+
+    memory[address] = point_mutation(choose_point_mutation(random, bit_flip_fraction), memory[address]);
+    return true;
+}
+
+// Simple struct to hold rate and random generator to pass to CPU executions.
+pub const FlawSource = struct {
+    const Self = @This();
+
+    flaw_interval: u32,
+    random: std.Random,
+
+    fn should_flaw(self: *Self) bool {
+        if (self.flaw_interval == 0) {
+            return false;
+        }
+
+        return self.random.uintLessThan(u32, self.flaw_interval) == 0;
+    }
+
+    // Applies to sub, inc, dec, or1, and shl operations.
+    pub fn deviation(self: *Self) i2 {
+        if (self.should_flaw()) {
+            return if (self.random.boolean()) -1 else 1;
+        }
+
+        return 0;
+    }
+};
+
 //
 // AI generated unit tests.
 //
@@ -280,5 +320,214 @@ test "cosmic ray is reproducible from equal seeds" {
         );
     }
     try testing.expectEqualSlices(Instruction, &memory_a, &memory_b);
+    try testing.expectEqual(prng_a.s, prng_b.s);
+}
+
+const copy_test_draws = 1000;
+
+test "copy error with rate 0 is disabled: no mutation and no draws" {
+    var prng = std.Random.Xoshiro256.init(12345);
+    const state_before = prng.s;
+    var memory = [_]Instruction{ .nop_0, .inc_a, .divide, .jmp };
+    const original = memory;
+    for (0..copy_test_draws) |i| {
+        const address: u16 = @intCast(i % memory.len);
+        try testing.expect(!copy_error_mutation(prng.random(), &memory, address, 0, 0.5));
+    }
+    try testing.expectEqualSlices(Instruction, &original, &memory);
+    try testing.expectEqual(state_before, prng.s);
+}
+
+test "copy error with rate 1 always hits and touches only the given address" {
+    var prng = std.Random.Xoshiro256.init(12345);
+    const random = prng.random();
+    var memory = [_]Instruction{.nop_0} ** 16;
+    for (0..copy_test_draws) |i| {
+        const address: u16 = @intCast(i % memory.len);
+        const before = memory;
+        try testing.expect(copy_error_mutation(random, &memory, address, 1, 0.5));
+        for (before, memory, 0..) |old, new, j| {
+            if (j != address) try testing.expectEqual(old, new);
+        }
+    }
+}
+
+test "copy error with rate 1 and fraction 1 flips exactly one bit of the given cell" {
+    var prng = std.Random.Xoshiro256.init(12345);
+    const random = prng.random();
+    var memory = [_]Instruction{.nop_0} ** 16;
+    for (0..copy_test_draws) |i| {
+        const address: u16 = @intCast(i % memory.len);
+        const before = memory;
+        try testing.expect(copy_error_mutation(random, &memory, address, 1, 1));
+        try testing.expectEqual(@as(usize, 1), countChangedCells(&before, &memory));
+        const diff = @intFromEnum(before[address]) ^ @intFromEnum(memory[address]);
+        try testing.expectEqual(@as(u8, 1), @popCount(diff));
+    }
+}
+
+test "copy error can mutate the first and last cells" {
+    var prng = std.Random.Xoshiro256.init(12345);
+    const random = prng.random();
+    var memory = [_]Instruction{.nop_0} ** 8;
+    const last: u16 = memory.len - 1;
+
+    try testing.expect(copy_error_mutation(random, &memory, 0, 1, 1));
+    try testing.expect(memory[0] != .nop_0);
+    try testing.expect(copy_error_mutation(random, &memory, last, 1, 1));
+    try testing.expect(memory[last] != .nop_0);
+    for (memory[1..last]) |cell| try testing.expectEqual(Instruction.nop_0, cell);
+}
+
+test "copy error that misses returns false and leaves memory unchanged" {
+    var prng = std.Random.Xoshiro256.init(12345);
+    const random = prng.random();
+    var memory = [_]Instruction{ .nop_0, .inc_a, .divide, .jmp };
+    var misses: usize = 0;
+    for (0..copy_test_draws) |i| {
+        const address: u16 = @intCast(i % memory.len);
+        const before = memory;
+        if (!copy_error_mutation(random, &memory, address, 1_000_000, 0.5)) {
+            misses += 1;
+            try testing.expectEqualSlices(Instruction, &before, &memory);
+        }
+    }
+    // A one in a million chance per call should essentially never hit.
+    try testing.expect(misses >= copy_test_draws - 1);
+}
+
+test "copy error hit frequency is roughly one per rate calls" {
+    var prng = std.Random.Xoshiro256.init(12345);
+    const random = prng.random();
+    var memory = [_]Instruction{.nop_0} ** 16;
+    const calls = 10_000;
+    const rate = 10;
+    var hits: usize = 0;
+    for (0..calls) |i| {
+        const address: u16 = @intCast(i % memory.len);
+        if (copy_error_mutation(random, &memory, address, rate, 0.5)) hits += 1;
+    }
+    // Expected 1000 hits; allow a generous band so the test is not brittle.
+    try testing.expect(hits > 800);
+    try testing.expect(hits < 1200);
+}
+
+test "copy error draws the trial before choosing the mutation" {
+    // Replay the documented draw order by hand on an identically seeded generator:
+    // one trial draw in 0..rate-1, then choose_point_mutation, then apply it.
+    var prng_helper = std.Random.Xoshiro256.init(2024);
+    var prng_manual = std.Random.Xoshiro256.init(2024);
+    const random_manual = prng_manual.random();
+
+    var memory_helper = [_]Instruction{ .inc_a, .jmp, .divide, .nop_1 };
+    var memory_manual = memory_helper;
+    const rate: u32 = 3;
+    const address: u16 = 2;
+
+    for (0..copy_test_draws) |_| {
+        const hit = copy_error_mutation(prng_helper.random(), &memory_helper, address, rate, 0.5);
+
+        const expected_hit = random_manual.uintLessThan(u32, rate) == 0;
+        if (expected_hit) {
+            const mutation = choose_point_mutation(random_manual, 0.5);
+            memory_manual[address] = point_mutation(mutation, memory_manual[address]);
+        }
+
+        try testing.expectEqual(expected_hit, hit);
+        try testing.expectEqualSlices(Instruction, &memory_manual, &memory_helper);
+        try testing.expectEqual(prng_manual.s, prng_helper.s);
+    }
+}
+
+test "copy error is reproducible from equal seeds" {
+    var prng_a = std.Random.Xoshiro256.init(8675309);
+    var prng_b = std.Random.Xoshiro256.init(8675309);
+    var memory_a = [_]Instruction{.nop_0} ** 16;
+    var memory_b = [_]Instruction{.nop_0} ** 16;
+    for (0..copy_test_draws) |i| {
+        const address: u16 = @intCast(i % memory_a.len);
+        try testing.expectEqual(
+            copy_error_mutation(prng_a.random(), &memory_a, address, 3, 0.5),
+            copy_error_mutation(prng_b.random(), &memory_b, address, 3, 0.5),
+        );
+    }
+    try testing.expectEqualSlices(Instruction, &memory_a, &memory_b);
+    try testing.expectEqual(prng_a.s, prng_b.s);
+}
+
+//
+// M5 flaw source tests.
+//
+
+const flaw_test_draws = 1000;
+
+test "flaw source with interval 0 is disabled: always 0 and no draws" {
+    var prng = std.Random.Xoshiro256.init(12345);
+    const state_before = prng.s;
+    var source = FlawSource{ .flaw_interval = 0, .random = prng.random() };
+    for (0..flaw_test_draws) |_| {
+        try testing.expectEqual(@as(i2, 0), source.deviation());
+    }
+    try testing.expectEqual(state_before, prng.s);
+}
+
+test "flaw source with interval 1 flaws every request by exactly one" {
+    var prng = std.Random.Xoshiro256.init(12345);
+    var source = FlawSource{ .flaw_interval = 1, .random = prng.random() };
+    var minus: usize = 0;
+    var plus: usize = 0;
+    for (0..flaw_test_draws) |_| {
+        switch (source.deviation()) {
+            -1 => minus += 1,
+            1 => plus += 1,
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    // Both directions occur; neither sign is favored by much.
+    try testing.expect(minus > flaw_test_draws * 4 / 10);
+    try testing.expect(plus > flaw_test_draws * 4 / 10);
+}
+
+test "flaw source hits roughly once per interval requests with balanced signs" {
+    var prng = std.Random.Xoshiro256.init(12345);
+    var source = FlawSource{ .flaw_interval = 10, .random = prng.random() };
+    const calls = 10_000;
+    var minus: usize = 0;
+    var plus: usize = 0;
+    for (0..calls) |_| {
+        switch (source.deviation()) {
+            -1 => minus += 1,
+            0 => {},
+            1 => plus += 1,
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    // Expected 1000 hits; allow a generous band so the test is not brittle.
+    const hits = minus + plus;
+    try testing.expect(hits > 800);
+    try testing.expect(hits < 1200);
+    try testing.expect(minus > hits * 4 / 10);
+    try testing.expect(plus > hits * 4 / 10);
+}
+
+test "flaw source runs a trial on every enabled request" {
+    var prng = std.Random.Xoshiro256.init(12345);
+    var source = FlawSource{ .flaw_interval = 3, .random = prng.random() };
+    for (0..flaw_test_draws) |_| {
+        const state_before = prng.s;
+        _ = source.deviation();
+        // Hit or miss, an enabled request always advances the generator.
+        try testing.expect(!std.mem.eql(u64, &state_before, &prng.s));
+    }
+}
+
+test "flaw source is reproducible from equal seeds" {
+    var prng_a = std.Random.Xoshiro256.init(8675309);
+    var prng_b = std.Random.Xoshiro256.init(8675309);
+    var source_a = FlawSource{ .flaw_interval = 3, .random = prng_a.random() };
+    var source_b = FlawSource{ .flaw_interval = 3, .random = prng_b.random() };
+    for (0..flaw_test_draws) |_| {
+        try testing.expectEqual(source_a.deviation(), source_b.deviation());
+    }
     try testing.expectEqual(prng_a.s, prng_b.s);
 }
