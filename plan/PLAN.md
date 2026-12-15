@@ -9,8 +9,8 @@ connecting it to the next module.
 
 - Checked items describe existing foundations, not a promise that an entire phase is finished.
   New acceptance criteria remain unchecked until implemented and verified. Phases 1–3 are
-  complete. Phase 4 is in progress (M1 done, M2 started); Phases 5–7 and the feature
-  flags are not yet wired into execution.
+  complete. Phase 4 is in progress (M1–M5 done); Phases 5–7 and the feature flags are
+  not yet wired into execution.
 - Numbered steps give **Do** (what to build), **In/Out** (each new item's inputs,
   outputs, and state it reads or changes, as pseudo-signatures), **Test** (what to prove),
   and **Done when** (the observable result). Configuration fields are compile-time
@@ -54,28 +54,20 @@ The deterministic core is implemented and tested:
   static simulation storage, inoculates the ancestor at address zero, and calls `run`
   with a 20,000-instruction budget.
 
-Mutation has started:
-
-- `src/sim/mutation.zig` defines `PointMutation` (flip one of the five opcode bits, or
-  replace the opcode) and a pure `point_mutation` function with tests. The `src/root.zig`
-  test block imports it.
-- M2 is partly done. `mutation_bit_flip_fraction` is in `config.zon`, validated for
-  range, exported, and present in both test configurations. `choose_point_mutation`
-  has an implementation but no tests. A three-generator `RandomStreamHandler` was
-  started; the plan now uses one simulation-owned generator instead, so it will be
-  removed. Nothing draws random mutations yet.
+All three of the paper's mutation types are active (M1–M5): cosmic rays, copy errors,
+and execution flaws. Flaws cover an initial set of instructions; M7 adds the rest.
 
 Not started: genebank/statistics, persistence, and display. `GenotypeId` formatting and
 the nullable `parent_genotype` field exist, but births set that field to null and no
-genotype registration occurs. The production configuration has nonzero mutation rates
-and enables lineage/display, but those settings do nothing yet.
+genotype registration occurs. The production configuration enables lineage/display, but
+those settings do nothing yet.
 
 **Next steps, in order:**
 
-1. Finish Phase 4, step M2: keep the initialization generator as a `Simulation` field,
-   then test the point-mutation chooser.
-2. Phase 4, step M3: background (cosmic) mutation, the first visible mutation.
-3. Phase 4, steps M4–M5: copy errors, then execution flaws.
+1. Phase 4, step B1: minimum birth checks.
+2. Phase 4: genebank and statistics.
+3. Phase 4: lineage.
+4. Phase 4, steps M6–M7: generation-relative rates, then the flaw audit.
 
 ---
 
@@ -104,8 +96,6 @@ complete lifecycle operations before another instruction executes.
 Use compile-time parameters for capacities, stack depth, instruction definitions,
 ancestor instructions, and optional features. Keep mutable soup contents, ownership,
 creatures, queues, RNG state, and statistics at runtime.
-Mutation state and scratch space are bounded by the configured soup and creature
-capacities; resizing a daughter refers to its allocation in the soup.
 
 Production configuration comes from `src/config.zig`, which imports `src/config.zon`,
 validates a typed configuration, and exports its fields as constants. `Simulation(config)`
@@ -223,7 +213,7 @@ A cached display selection must validate the organism identity when a slot is re
 | `divide` | Payload-free request; simulation must validate and complete division for the executing creature |
 | `error_condition` | Expected VM fault; record one error |
 | `hard_instruction_success` | Apply the scheduler's hard-instruction reward |
-| `copied(address)` | Planned in M4: a successful `mov_iab` wrote the normalized destination `address`; simulation runs copy-error and span bookkeeping |
+| `copied(address)` | A successful `mov_iab` wrote the normalized destination `address`; simulation runs the copy-error trial |
 
 `CPU.step` fetches an `Instruction`, dispatches through `execute`, and increments the
 creature's executed counter once. Execution handlers own every instruction-pointer
@@ -303,21 +293,64 @@ per eligible arithmetic/bit execution, where
 Disable flaws when either input is zero. An interval of 1 means every opportunity.
 Thus `flaw_rate = 1.5` is a multiplier, not a 2/3 probability per instruction.
 
-The final rate model follows [Tierra's generation-relative controls](../reference/Tierra/tierra/bookeep.c):
-background rates account for population generation time and the chance of hitting a
-creature; copy rates scale with average genome size; flaw rates scale with
-instructions per replication and are independent of copy rates. Use Tierra's startup
-estimates, periodic recalculation, and randomized countdowns for these three clocks.
-Give each birth operator its own repeat-until-miss rate. Zero disables its operator
-without consuming randomness; reject settings that would make a birth loop nonterminating.
+The final rate model (M6) sets each rate relative to how fast creatures replicate, so
+a setting means "about one event per N generations" whatever size creatures evolve to.
+The paper's Figure 4 runs use this kind of setting: for example, a copy error about once
+every 4 generations, a flaw every 6, and a cosmic ray every 8.
+
+It uses three statistics, measured over each interval of 1,000,000 executed instructions:
+
+- `average_size`: the mean size (`mother_alloc.len`) of the living creatures.
+- `average_population`: the time-weighted mean number of living creatures over the interval.
+- `instructions_per_replication`: for the births in the interval, the mean number of
+  instructions the mother executed since her previous birth (or since she was born).
+
+Three settings, `generations_per_cosmic`, `generations_per_copy_error` and
+`generations_per_flaw` (0 disables), give the rates:
+
+```text
+copy_rate   = 2 × generations_per_copy_error × average_size
+flaw_rate   = 2 × generations_per_flaw × instructions_per_replication
+generation_time = average_population × instructions_per_replication
+cosmic_rate = 2 × generations_per_cosmic × generation_time × (average_size / soup_size)
+```
+
+The copy rate counts copies, so one generation is one genome's worth of copies. The flaw
+rate counts flaw checks, so one generation is one replication's worth of instructions.
+The cosmic rate counts executed instructions across the whole soup; the
+`average_size / soup_size` factor is the chance that a random cell lands in a given
+creature.
+
+- **Startup.** Before the first interval ends there are no measurements, so compute the
+  rates once after inoculation from estimates: `instructions_per_replication = 10 ×
+  average_size` and `generation_time = instructions_per_replication × floor(soup_size /
+  (4 × average_size))`.
+- **Recalculation.** At the end of every interval, recompute all three rates from that
+  interval's statistics, then reset the statistics. If an interval had no births, use
+  100,000 for `instructions_per_replication`.
+- **Countdowns.** Each rate drives a countdown instead of an independent trial:
+
+  ```text
+  counter starts at 0
+  on each opportunity:
+      counter += 1
+      if rate > 0 and counter >= rate:
+          hit
+          counter = uniform draw in 0..rate-1
+  ```
+
+  After a hit, the next one comes between 1 and `rate` opportunities later, about
+  `rate / 2` on average; that is why each formula has the factor 2. Recalculating a rate
+  does not reset its counter; if the counter is already at or above the new rate, the
+  next opportunity hits.
 
 The simulation owns one generator, seeded with `rng_seed`. Initialization fills the
-soup from it, and every later mutation draw continues the same sequence, as Tierra
-does with its single generator. Filling the soup always takes exactly `soup_size`
-draws, so runs stay reproducible; the mutation sequence does depend on soup size.
-Record the seed and the draw order; rendering, logging, and reporting must not
-consume this generator. Match Tierra's event rules and distributions, not its C RNG
-sequence.
+soup from it, and every later mutation draw continues the same sequence (Tierra's
+implementation also uses a single generator). Filling the soup always takes exactly
+`soup_size` draws, so runs stay reproducible; the mutation sequence does depend on soup
+size. Record the seed and the draw order; rendering, logging, and reporting must not
+consume this generator. Reproduce the event rules and distributions in this plan, not
+the exact random sequence of any other implementation.
 
 With one shared generator, any change to how often one mutation class draws shifts
 every later draw for the others. For example, turning copy errors on moves every later
@@ -597,16 +630,22 @@ Useful Ziglings:
 ### Phase 4: Evolution and Lineage
 
 Goal: extend the deterministic core with mutation, then genotype tracking/statistics,
-then ordered organism events. Work in this order: Mutation 4A (M1–M5), Mutation 4B
-(M6–M9), Genebank, Lineage, then Mutation Parity 4C (M10–M11), which needs genebank
-statistics. Module paths other than `src/sim/mutation.zig` are proposed additions.
+then ordered organism events. Work in this order: Mutation 4A (M1–M5), Birth Checks
+(B1), Genebank, Lineage, then Mutation Parity 4B (M6–M7), which needs genebank statistics.
+Module paths other than `src/sim/mutation.zig` are proposed additions.
 
 #### Mutation (`src/sim/mutation.zig`)
 
+Zierra implements only the mutation types described in the paper: cosmic rays, copy
+errors, and execution flaws. Later versions of Tierra also edit daughters at birth (point
+mutation, crossover, insertion, and deletion); those operators are out of scope.
+Genomes still change size and recombine, because mutated creatures mis-measure themselves
+and parasites copy sloppily.
+
 Add one class at a time and keep the mutation-free baseline: with every rate zero, all
 existing tests pass unchanged and no mutation randomness is drawn. The endpoint is
-behavioral coverage of all mutation operators in Tierra's C reference, not a port
-of its data structures or unsafe edge cases. See
+behavioral coverage of the paper's three mutation types, not a port of Tierra's data
+structures or unsafe edge cases. See
 [Mutation Units and Reproducibility](#mutation-units-and-reproducibility) for the
 initial checkpoint and the final rate model.
 
@@ -615,10 +654,8 @@ validation, export), and both test configurations in `src/sim/simulation.zig` wi
 disabled value. Keep `mutation.zig` free of simulation imports: it takes a soup or
 instruction slice plus a `std.Random`, so its tests need no full simulation.
 
-**Checkpoint 4A: execution-time mutations** ([Tierra CPU](../reference/Tierra/tierra/instruct.c),
-[post-instruction processing](../reference/Tierra/tierra/tierra.c),
-[`mut_site`](../reference/Tierra/tierra/operator.c)). Background, copy, and birth
-events share one point-mutation rule: with probability `mutation_bit_flip_fraction`
+**Checkpoint 4A: the three mutation types.** Background and copy events
+share one point-mutation rule: with probability `mutation_bit_flip_fraction`
 flip one uniformly chosen opcode bit, otherwise draw a replacement uniformly from all
 32 opcodes (it may equal the original).
 
@@ -628,7 +665,7 @@ flip one uniformly chosen opcode bit, otherwise draw a replacement uniformly fro
   one seeded generator that later mutation steps draw from, and a function turns its
   draws into a `PointMutation`. Nothing calls the chooser yet.
 
-  Already done: `mutation_bit_flip_fraction` (Tierra's `MutBitProp`) is in `config.zon`,
+  Already done: `mutation_bit_flip_fraction` is in `config.zon`,
   the `Config` struct, its exports, and both test configurations; its range is
   validated. `choose_point_mutation` is implemented.
 
@@ -715,14 +752,14 @@ flip one uniformly chosen opcode bit, otherwise draw a replacement uniformly fro
   The CPU reports a successful copy and its destination through `ExecResult`, as it
   already does for `mal_request` and `divide`. The simulation decides whether to
   mutate. `CPU.step` and `execute` take no new arguments, and the CPU draws no
-  randomness. Tierra's `movii` mutates the written cell inside the same instruction;
-  mutating it when the simulation handles the outcome is equivalent, because nothing
-  reads the soup between the CPU returning and that handling.
+  randomness. Mutating the written cell when the simulation handles the outcome, rather
+  than inside the instruction, gives the same result, because nothing reads the soup
+  between the CPU returning and that handling.
 
   Do:
   1. **Self-copy fault (its own commit; no mutation involved).** In `mov_iab`, treat a
-     self-copy (normalized `ax == bx`) as a fault, exactly like a denied write. Tierra's
-     `movii` does the same. The ancestor never copies onto its own source, so
+     self-copy (normalized `ax == bx`) as a fault, exactly like a denied write (checked
+     against Tierra's implementation). The ancestor never copies onto its own source, so
      replication is unchanged.
   2. **`copied` outcome.** Add a `copied: u16` variant to `ExecResult`. Its payload is the
      normalized destination `d`. After a successful write, `mov_iab` returns `copied(d)`
@@ -770,7 +807,7 @@ flip one uniformly chosen opcode bit, otherwise draw a replacement uniformly fro
   Done when: production runs produce copy mutations, and `cpu.zig` has no simulation
   import and draws no randomness.
 
-- [ ] **M5. Execution flaws (initial set).** Goal: some arithmetic and bit instructions
+- [x] **M5. Execution flaws (initial set).** Goal: some arithmetic and bit instructions
   occasionally produce a result that is off by one.
 
   A "deviation" is −1, 0, or +1. The flaw interval is
@@ -795,11 +832,12 @@ flip one uniformly chosen opcode bit, otherwise draw a replacement uniformly fro
      and the other helpers. Add a test source that counts calls and returns a fixed
      deviation; handler tests use it to force −1, 0, or +1.
   4. In `execute`, pass `flaw_source` itself to the handlers of the instructions below;
-     `execute` never asks for a deviation. Each handler asks the source at the point
-     where Tierra calls `flaw()`. This keeps one pattern for M11, where one instruction
-     can have several checks, and the handler decides how many draws it needs. Handlers
-     stay deterministic under a fixed test source. Handlers not listed do not take a
-     flaw source. These rules follow Tierra:
+     `execute` never asks for a deviation. Each handler asks the source once for each
+     value it flaws, at the point where it computes that value. This keeps one pattern
+     for M7, where one instruction can have several checks, and the handler decides how
+     many draws it needs. Handlers stay deterministic under a fixed test source. Handlers
+     not listed do not take a flaw source. These rules were checked against Tierra's
+     implementation:
 
      | Instruction | Effect with deviation `dev` |
      | --- | --- |
@@ -807,7 +845,7 @@ flip one uniformly chosen opcode bit, otherwise draw a replacement uniformly fro
      | `or1` | `cx` XOR `(1 + dev)`: flips nothing, bit 0, or bit 1 |
      | `shl` | shift `cx` left by `1 + dev`: 0, 1, or 2 places |
 
-     All other instructions get flaw checks later, in M11.
+     All other instructions get flaw checks later, in M7.
 
   In/Out:
 
@@ -835,141 +873,76 @@ each draw instead of storing a `std.Random` value. Explain why enabling copy err
 changes where later cosmic rays land, even with the same seed. Explain why copy errors
 are reported out through `ExecResult` while flaws are passed into the CPU.
 
-**Checkpoint 4B: birth operators** ([Tierra genetic operators](../reference/Tierra/tierra/operator.c)).
-Birth operators edit a daughter's genome during `divide`, before she becomes a
-creature. Each operator has its own rate field in the configuration:
+#### Birth Checks (`src/sim/simulation.zig`)
 
-- Rate 0 disables the operator without drawing.
-- Otherwise, apply the operator repeatedly while a uniform draw in `0..rate-1` is 0
-  (Tierra's `GenPer*` loops). An operator can hit zero, one, or several times per birth.
-- Reject a rate of 1 at compile time, because then the loop never ends.
+- [x] **B1. Minimum birth checks.** Goal: reject daughters that are too small or mostly uncopied. Without this, a creature can divide without copying anything, and the genebank would record each junk daughter as a new genotype.
 
-So that forced tests do not depend on the random loop, write each operator as two
-pieces: a function that applies one hit given explicit choices (site, cut, donor), and
-a loop that draws those choices and calls it.
+  The paper does not describe these checks; they come from Tierra's implementation. They are not mutations and draw no randomness.
 
-- [ ] **M6. Daughter genetic span.** Goal: know which part of a daughter allocation
-  was actually copied into, so birth operators edit only that part.
+  | Setting | Type | Production value | Meaning |
+  | --- | --- | --- | --- |
+  | `min_creature_size` | `u16` | 12 | Smallest daughter `mal` may allocate; 0 disables |
+  | `min_copied_fraction` | `f32` | 0.5 | Part of the daughter that must be copied before `divide`; 0 disables |
+
+  Tierra uses 12 for the size, and between 0.3 and 0.7 for the fraction depending on the
+  configuration. Use 0.5 because the paper's Appendix E creature allocates 72 cells and
+  copies only 36, and a higher value would reject it.
 
   Do:
-  1. Add `daughter_span` to `Creature`: an optional inclusive range of offsets into
-     `daughter_alloc` (Tierra's `MovOffMin`/`MovOffMax`).
-  2. After each successful `mov_iab` whose destination is inside the daughter, widen the
-     span to include that offset. Do this in the simulation's `copied(d)` branch from
-     M4, which already has the destination.
-  3. Reset the span to null on allocation, death, and birth.
-  4. Add `genetic_region` to `Creature`: an absolute range inside `mother_alloc`
-     (Tierra's `mg`). At birth, the child's region is the committed span. An inoculated
-     creature's region is its whole allocation. Donors (M8–M9) are read through it.
+  1. Add both settings to the configuration. Reject a `min_copied_fraction` that is not
+     finite or not in `[0, 1]`, and a `min_creature_size` larger than the soup. Both test
+     configurations use 0, so existing tests with tiny daughters still pass.
+  2. In `mal_request`, reject a size below `min_creature_size` the same way as a size of 0.
+     Inoculation is not checked.
+  3. Add `daughter_copies: u16 = 0` to `Creature`. In the `copied(d)` branch, add 1
+     (saturating) when `d` is inside `daughter_alloc`. Copies into the mother's own memory
+     do not count. Reset it to 0 after a successful allocation and a successful division.
+  4. In `divide`, reject the division when too little was copied:
+
+     ```text
+     required = floor(daughter_alloc.len * min_copied_fraction)
+     if daughter_copies < required: reject, like the other failed checks
+     ```
+
+     Do this after the allocation is validated and before a slot is popped from
+     `free_slots`. Rejecting after the pop would lose the slot.
+
+  A rejected division keeps the daughter and her count, so the mother can copy more and try again. She cannot request another daughter meanwhile. If she never copies enough, her errors move her up the reaper queue.
+
+  Copying to the same cell twice counts twice, as in Tierra. Tierra also requires the
+  distance between the first and last copied cells to be at least 12; Zierra leaves that out so it does not have to track the copied range.
 
   In/Out:
 
   | Item | Inputs | Output / effect |
   | --- | --- | --- |
-  | `daughter_span` field | none | `?{first, last: u16}`, offsets into `daughter_alloc` |
-  | `genetic_region` field | none | `Allocation`, absolute and inside `mother_alloc` |
-  | `copied(d)` branch in `Simulation.step` | destination address of a successful copy | may widen `daughter_span` |
+  | `min_creature_size`, `min_copied_fraction` | none (config constants) | read by `mal_request` and `divide` |
+  | `Creature.daughter_copies` | none (field, `u16`) | successful copies into the current daughter |
+  | `copied(d)` branch in `Simulation.step` | destination address of a successful copy | may increment `daughter_copies`; the copy-error trial is unchanged |
+  | `mal_request`, `divide` | existing args | signatures unchanged; more requests are rejected |
 
-  No function signatures change.
+  Test (with a test configuration that enables both checks):
+  - `mal` one cell below the minimum fails and changes only `fl`, errors, and reaper
+    position; exactly the minimum succeeds.
+  - `divide` with one copy too few fails the same way and loses no slot or identity. After
+    one more copy into the daughter, it succeeds.
+  - Copies into the mother's own memory and denied copies do not count.
+  - The count is 0 after a successful allocation and a successful division, and a rejected
+    `mal` or `divide` leaves it unchanged.
+  - A 72-cell daughter with 36 copies is accepted at a fraction of 0.5.
+  - With both settings at their production values, the two-generation ancestor test still
+    passes. With both at 0, behavior is unchanged.
 
-  Test:
-  - The ancestor's copy loop produces span `0..79`.
-  - Out-of-order writes widen both ends.
-  - Writes to the mother's own memory and denied writes leave the span unchanged.
-  - The child's `genetic_region` matches the span; an inoculated creature's matches its
-    allocation.
-
-- [ ] **M7. Birth pipeline and birth point mutation (operator 1).** Goal: `divide` runs
-  birth operators, starting with one that mutates random sites in the daughter.
-
-  Do:
-  1. Add `birth_point_rate: u32` to the configuration (0 disables; reject 1).
-  2. Draw from the simulation's `rng`, like every other mutation class. Birth operators
-     run in table order, so their draws follow that order.
-  3. In `mutation.zig`, add the two pieces: apply one hit (a site offset and a
-     `PointMutation`) to a genome slice, and a loop that, per hit, draws a uniform site
-     in the slice and a point mutation, then applies them.
-  4. In `Simulation.divide`, after every eligibility check passes and before ownership
-     transfers, run the operator on the daughter's genetic span. A division that fails
-     its checks runs no operators.
-
-  In/Out:
-
-  | Item | Inputs | Output / effect |
-  | --- | --- | --- |
-  | `birth_point_rate` | none (config constant `u32`) | read by `divide` |
-  | apply one hit | `genome: []Instruction`, site offset, `PointMutation` | edits one cell in place |
-  | birth point loop | `genome: []Instruction`, `std.Random`, `rate: u32`, `bit_flip_fraction: f32` | hit count; edits the slice in place |
-  | `Simulation.divide` | `*Self`, `*CreatureType` | signature unchanged |
-
-  Test:
-  - Apply one hit changes only the given site.
-  - Using a daughter span shorter than the allocation, mutations land only inside the
-    span.
-  - Two hits on the same site: the second sees the first's result.
-  - A failed division draws nothing: the simulation's `rng` state is unchanged.
-  - With `birth_point_rate = 0`, ancestor replication is unchanged.
-Operators 2–8 below use a donor and may change the daughter's size. They share these
-rules:
-
-- **Order.** `divide` applies operators in the order of the table. Each edit sees the
-  daughter genome as the previous edit left it.
-- **Scratch buffer.** Build the edited genome in a fixed scratch buffer of `soup_size`
-  instructions inside the simulation. Copy it into the soup only after its final size
-  and placement are validated, so a skipped or failed edit leaves no partial writes.
-- **Donors.** Pick a donor like Tierra's `RandomCell`: from the mother, move a uniform
-  number of steps (`0..population-1`) along the slicer queue. The mother can be her own
-  donor. Read the donor's live `genetic_region` and never write to it.
-- **Same-size donors.** Operator 2 then walks the queue to the first creature within the
-  size tolerance (Tierra's `FindRandCellOfSize`). If none exists, it skips the edit.
-- **Skips.** An operator with no legal cut, span, or donor skips its edit; that is not
-  an error.
-- **One operator per commit**, each with a config rate field (0 disables, 1 rejected)
-  and forced tests that call the apply-one-hit function directly.
-
-  | Order | Operator | Effect on the daughter |
-  | --- | --- | --- |
-  | 1 | Birth point mutation | Mutate one site in the copied genetic span. |
-  | 2 | Same-size instruction crossover | Replace one side of an aligned cut with the corresponding donor instructions, bounded by the common span. Require a donor within the configured size tolerance and keep daughter length unchanged. |
-  | 3 | Variable-size instruction crossover | Join a daughter prefix to a donor suffix or a donor prefix to a daughter suffix, using independent interior cuts and retaining the larger daughter side (the suffix on a tie). |
-  | 4 | Instruction insertion | Insert a contiguous donor instruction block at an instruction boundary, including either end. |
-  | 5 | Instruction deletion | Remove a contiguous block of one to half the daughter's instructions. |
-  | 6 | Segment crossover | Join daughter and donor fragments at NOP-template segment boundaries; the result can resize the daughter. |
-  | 7 | Segment insertion | Insert contiguous donor segments between daughter segments or at either end. |
-  | 8 | Segment deletion | Remove a contiguous block of one to half the daughter's segments, including its leading template where present and preserving the following delimiter where present. |
-
-- [ ] **M8. Size-changing commit, then instruction-level operators (2–5).**
-  Do first: make `divide` able to commit a genome whose length differs from the copied
-  span. Keep the non-genetic space allowance around the genome. Check the minimum
-  creature and genome sizes, the fraction of the allocation that was copied, and the
-  size limit relative to the parent. Then resize the daughter allocation in place or
-  relocate it, and revalidate. If the new genome cannot fit, the division must leave no
-  partial writes, no broken ownership, and no birth with the wrong size.
-  Then add operators 2, 3, 4, and 5, one per commit.
-  Test: each operator at both ends and in the middle of the genome; an unavailable
-  donor; a resize that does not fit; the donor's memory unchanged afterwards.
-- [ ] **M9. Segment operators (6–8).** A segment is a run of code delimited by NOP
-  templates. Follow Tierra's rules for where segments start and end and which template
-  is kept at a seam. Add operators 6, 7, and 8, one per commit.
-  Test: genomes with a leading template, a trailing template, no templates, and fewer
-  than two segments.
-
-Once the genebank exists, register the committed genome during `divide`. That way
-registration happens before the same step's cosmic trial.
-
-Done when (4B): forced tests cover every operator, including replacements that change
-nothing, repeated edits, unavailable donors, and failed resizes. Tests also verify that
-donors are unchanged, the committed birth is correct, runs with every rate 0 are
-unchanged, the same seed gives the same run, and split and uninterrupted instruction
-budgets give the same state.
+  Done when: `zig build test` passes and `zig build run` completes with the production
+  values.
 
 #### Genebank and Statistics (`src/sim/genebank.zig`)
 
 - [ ] Register genomes at successful inoculation and division using owned copies.
-  For mutation parity, use the committed genetic region after all birth operators,
-  not the surrounding non-genetic allocation. Deduplicate by instruction content;
-  if using hashes, compare content after a hash match. Register births before the
-  later cosmic event.
+  A creature's genome is its whole mother allocation, as in the paper, where a
+  creature's size is the size of its allocated block. Deduplicate by instruction
+  content; if using hashes, compare content after a hash match. Register births during
+  `divide`, before the same step's cosmic trial.
 - [ ] Reuse `GenotypeId` and its size/three-letter representation. Allocate base-26
   labels per size class (`0080aaa`, `0080aab`, ...); report exhaustion after `zzz`.
   Store the creature's birth genotype separately from `parent_genotype`, which comes
@@ -1008,27 +981,47 @@ different parents, breeds-true detection, census updates, and failure cleanup.
 - [ ] Honor `lineage_enabled`: disabling tracing opens no lineage file and changes
   neither simulation randomness nor genebank/census behavior.
 
-#### Mutation Parity (Checkpoint 4C)
+#### Mutation Parity (Checkpoint 4B)
 
 Do this last in Phase 4: the rate model consumes genebank statistics, and lineage
 output makes its effect observable.
 
-- [ ] **M10. Generation-relative rates.** Replace 4A's independent trials with
-  Tierra's randomized countdowns (after a hit, the next count is a uniform draw below
-  the rate, as in `flaw()` and `movii`). Derive the background, copy, and flaw rates
-  from `GenPerBkgMut`, `GenPerMovMut`, and `GenPerFlaw`-style settings using the
-  population statistics in [bookeep.c](../reference/Tierra/tierra/bookeep.c): startup
-  estimates first, then periodic recalculation. Keep the 4A model selectable through
-  configuration so existing forced tests remain valid.
-- [ ] **M11. Flaw audit.** Add flaw checks to the remaining instructions, following
-  each `flaw()` call in [instruct.c](../reference/Tierra/tierra/instruct.c): register
-  moves and `zero`, push/pop values, template search start addresses, and the `mal`
-  size ([memalloc.c](../reference/Tierra/tierra/memalloc.c)). Pass `flaw_source` to
-  each of these handlers, as in M5. One instruction can have several checks; the
-  handler asks the source once per check, where Tierra does, keeping safe wrapping and
-  bounds/privilege checks.
+- [ ] **M6. Generation-relative rates.** Replace 4A's independent trials with the
+  countdowns and generation-relative rates described in
+  [Mutation Units and Reproducibility](#mutation-units-and-reproducibility). Add the
+  `generations_per_cosmic`, `generations_per_copy_error`, and `generations_per_flaw`
+  settings (0 disables). Track the three statistics, compute the startup estimates once
+  after inoculation, then recalculate at the end of every 1,000,000-instruction
+  interval. Keep the 4A model selectable through configuration so existing forced tests
+  remain valid.
 
-Exit criterion: forced tests cover each reference mutation operator and a repeatable
+- [ ] **M7. Flaw audit.** Add flaw checks to the remaining instructions. Pass
+  `flaw_source` to each of these handlers, as in M5. Each check asks the source once and
+  adds its deviation `dev` to one value. Wrap the result like other register
+  arithmetic, and run every bounds, ownership, and privilege check on the flawed value.
+  An instruction with several checks asks once per check, in the order listed.
+
+  | Instruction | Checks, in order |
+  | --- | --- |
+  | `zero` | `cx = 0 + dev` |
+  | `mov_cd`, `mov_ab` | Two: one when the source is read, one when the destination is written, so `dx = cx + dev1 + dev2` (likewise `bx` from `ax`) |
+  | `push_ax` … `push_dx` | Two: one when the register is read, one when the value is pushed, so the stack gets `register + dev1 + dev2` |
+  | `pop_ax` … `pop_dx` | The register gets `top + dev` |
+  | `ret` | The IP gets `top + dev`, normalized to the soup |
+  | `jmp`, `jmpb`, `adr`, `adrb`, `adrf` | One, only when the search finds a match: the match's start moves by `dev`, so the resulting address (the cell after the matched template) is off by one. A failed search asks nothing. `adr*` still stores the unflawed template length in `cx` |
+  | `jmp`, `jmpb` with an empty operand | The target is `bx + dev` |
+  | `call` | First the same match check as `jmp`, then one more when pushing: the return address pushed is `return_address + dev`. With an empty operand, only the push check |
+  | `if_cz` | The test is whether `cx + dev == 0`; `cx` is unchanged |
+  | `mov_iab` | Two, before normalization and the ownership and self-copy checks: the destination is `ax + dev1`, then the source is `bx + dev2`. `ax` and `bx` are unchanged |
+  | `mal` | Validate the requested size `cx` as now, then request `cx + dev` cells. A flawed size of 0 fails like any invalid request |
+  | `nop_0`, `nop_1`, `divide` | None |
+
+  This list was checked against Tierra's implementation. That implementation also
+  sometimes flaws which register an instruction reads or writes, so it can act on a
+  neighboring register. The paper describes flaws only as results off by plus or minus
+  one, so Zierra leaves register-selection flaws out.
+
+Exit criterion: forced tests cover each mutation type in this plan and a repeatable
 headless run reports consistent genotypes, census, and ordered lineage. Tests must
 not require evolution to produce a particular population shape.
 
@@ -1067,9 +1060,9 @@ and error cleanup before adding resumable state.
   Capture at completed instruction boundaries, including boundaries partway through
   a creature's slice.
 - [ ] Preserve all soup instructions, including unowned code;
-  ownership; live creature slots, CPU state, allocations, identities, counters, genetic
-  regions, in-progress daughter copy spans, and birth metadata.
-  Only initialized stack entries are data.
+  ownership; live creature slots, CPU state, allocations, identities, counters
+  (including `daughter_copies`), and birth metadata. Only initialized stack entries are
+  data.
 - [ ] Preserve slicer order/current position and `slice_remaining`, reaper order,
   exact `free_slots.items` order, next organism identity, the simulation RNG state and
   rate/countdown state, genebank/statistics, and event/observation sequencing state.
@@ -1178,7 +1171,7 @@ src/
         simulation.zig
         scheduler.zig
         ancestor.zig
-        mutation.zig          # Phase 4: point mutation (M1); chooser in progress (M2)
+        mutation.zig          # Phase 4: cosmic rays, copy errors, flaws (M1–M5)
         genebank.zig          # planned, Phase 4
     persistence/              # planned, Phases 4–5
         lineage.zig
@@ -1237,7 +1230,7 @@ runs, and structural invariants for larger runs.
 | Simulation initialization | Initialize caller-provided final storage in place, then inoculate separately | Explicit storage ownership; internal pointers remain valid |
 | Identity | Reusable `slot_id: u16` plus persistent `organism_id: u64` | Fast ownership checks and unambiguous lineage |
 | Queues | Separate intrusive slicer/reaper nodes | Constant-time linking with explicit lifetime rules |
-| RNG | One `Xoshiro256` field in `Simulation`, seeded with `rng_seed`; fills the soup, then supplies all mutation draws (M2) | Reproducible like Tierra's single generator, with one state to save; classes share a sequence, so tests compare runs rather than fixed outputs |
+| RNG | One `Xoshiro256` field in `Simulation`, seeded with `rng_seed`; fills the soup, then supplies all mutation draws (M2) | Reproducible, with one state to save (Tierra's implementation also uses a single generator); classes share a sequence, so tests compare runs rather than fixed outputs |
 | Genebank (planned) | Owned instruction sequences and birth-genotype identity | Stable history despite soup changes and slot reuse |
 | Persistence (planned) | Synchronous buffered output; data-only versioned checkpoints | Explicit ownership, error handling, and deterministic continuation |
 | Display (planned) | Optional C integration, read-only views on the simulation thread | Headless core remains usable without notcurses |
