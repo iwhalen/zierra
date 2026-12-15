@@ -110,7 +110,7 @@ pub fn Simulation(comptime config: anytype) type {
         }
 
         pub fn mal_request(self: *Self, size: u16, creature: *CreatureType) void {
-            if (size == 0 or creature.daughter_alloc != null) {
+            if (size < config.min_creature_size or creature.daughter_alloc != null) {
                 creature.cpu.fl = 1;
                 self.scheduler.on_error(creature);
                 return;
@@ -123,6 +123,7 @@ pub fn Simulation(comptime config: anytype) type {
             };
 
             creature.daughter_alloc = allocation;
+            creature.daughter_copies = 0;
             creature.cpu.ax = allocation.start;
             self.occupied_cells += allocation.len;
 
@@ -161,6 +162,14 @@ pub fn Simulation(comptime config: anytype) type {
                 return;
             }
 
+            // Check that the mother copied enough into the daughter to divide.
+            const required: u16 = @intFromFloat(@floor(@as(f32, @floatFromInt(creature.daughter_alloc.?.len)) * config.min_copied_fraction));
+            if (creature.daughter_copies < required) {
+                creature.cpu.fl = 1;
+                self.scheduler.on_error(creature);
+                return;
+            }
+
             // Check there are slots left to hand out.
             const daughter_id = self.free_slots.pop() orelse {
                 creature.cpu.fl = 1;
@@ -180,6 +189,7 @@ pub fn Simulation(comptime config: anytype) type {
 
             self.creatures[daughter_id] = daughter;
             creature.daughter_alloc = null;
+            creature.daughter_copies = 0;
 
             self.scheduler.add_child(creature, &self.creatures[daughter_id].?);
 
@@ -300,6 +310,10 @@ pub fn Simulation(comptime config: anytype) type {
                     self.scheduler.on_hard_success(creature);
                 },
                 .copied => |address| {
+                    const d_alloc = creature.daughter_alloc;
+                    if (d_alloc != null and d_alloc.?.start <= address and address < d_alloc.?.start + d_alloc.?.len) {
+                        creature.daughter_copies +|= 1;
+                    }
                     _ = copy_error_mutation(random, &self.soup.memory, address, config.copy_error_rate, config.mutation_bit_flip_fraction);
                 },
             }
@@ -427,6 +441,8 @@ const SimulationTestConfig = struct {
     lineage_enabled: bool = false,
     snapshot_interval: u64 = 0,
     flaw_interval: u32 = 0,
+    min_creature_size: u16 = 0,
+    min_copied_fraction: f32 = 0,
 };
 const simulation_test_config: SimulationTestConfig = .{};
 
@@ -455,6 +471,7 @@ fn SimulationTestState(comptime Sim: type) type {
             stack: @FieldType(CpuType, "stack"),
             mother: Allocation,
             daughter: ?Allocation,
+            daughter_copies: u16,
             errors: u32,
             executed: u64,
             copied: u64,
@@ -535,6 +552,7 @@ fn simulationTestSnapshot(sim: anytype) !SimulationTestState(@TypeOf(sim.*)) {
                 .stack = stack,
                 .mother = creature.mother_alloc,
                 .daughter = creature.daughter_alloc,
+                .daughter_copies = creature.daughter_copies,
                 .errors = creature.errors,
                 .executed = creature.instructions_executed,
                 .copied = creature.instructions_copied,
@@ -603,6 +621,7 @@ fn simulationTestNewborn(creature: anytype, slot: u16, identity: u64, allocation
     try std.testing.expectEqual(time, creature.origin_time);
     try std.testing.expectEqual(@as(u64, 0), creature.instructions_executed);
     try std.testing.expectEqual(@as(u64, 0), creature.instructions_copied);
+    try std.testing.expectEqual(@as(u16, 0), creature.daughter_copies);
     try std.testing.expectEqual(@as(u32, 0), creature.errors);
     try std.testing.expectEqual(allocation.start, creature.cpu.ip);
     try std.testing.expectEqual(@as(u16, 0), creature.cpu.ax);
@@ -1710,6 +1729,15 @@ test "simulation: split run budgets preserve partial slices births and reaping b
 }
 
 test "simulation: ancestor self examination and two generations reproduce without mutations" {
+    try simulationTestAncestorReplication(0, 0);
+}
+
+test "simulation: ancestor reproduces two generations under the production birth checks" {
+    const production = @import("../config.zig");
+    try simulationTestAncestorReplication(production.min_creature_size, production.min_copied_fraction);
+}
+
+fn simulationTestAncestorReplication(comptime min_creature_size: u16, comptime min_copied_fraction: f32) !void {
     const genome = @import("ancestor.zig").ancestor_genome;
     const config = .{
         .soup_size = @as(u16, 4096),
@@ -1726,6 +1754,8 @@ test "simulation: ancestor self examination and two generations reproduce withou
         .lineage_enabled = false,
         .snapshot_interval = @as(u64, 0),
         .flaw_interval = @as(u32, 0),
+        .min_creature_size = min_creature_size,
+        .min_copied_fraction = min_copied_fraction,
     };
     var sim: Simulation(config) = undefined;
     sim.init();
@@ -1798,6 +1828,201 @@ test "simulation: ancestor self examination and two generations reproduce withou
     try std.testing.expect(saw_beginning and saw_base and saw_end and saw_size);
     try std.testing.expect(saw_grandchild);
     try std.testing.expectEqualSlices(Instruction, &genome, sim.soup.memory[0..80]);
+}
+
+// Both birth checks enabled, with room for a mother and a daughter without reaping.
+const birth_check_test_config: SimulationTestConfig = blk: {
+    var config = simulation_test_config;
+    config.min_creature_size = 4;
+    config.min_copied_fraction = 0.5;
+    config.reaper_threshold = 0.9;
+    break :blk config;
+};
+
+test "simulation: mal rejects one cell below the minimum size and accepts exactly the minimum" {
+    const minimum = birth_check_test_config.min_creature_size;
+    var sim: Simulation(birth_check_test_config) = undefined;
+    sim.init();
+    // Inoculation is exempt from the minimum: both of these are a single cell.
+    const other = try sim.inoculate(&.{.nop_0}, 8);
+    const id = try sim.inoculate(&.{.nop_0}, 0);
+    const mother = &sim.creatures[id].?;
+    mother.cpu.ax = 123;
+
+    // Only the flag, the error count, and the reaper position may change.
+    var expected = try simulationTestSnapshot(&sim);
+    expected.creatures[id].?.fl = 1;
+    expected.creatures[id].?.errors = 1;
+    expected.reaper[0] = id;
+    expected.reaper[1] = other;
+    sim.mal_request(minimum - 1, mother);
+    try std.testing.expectEqualDeep(expected, try simulationTestSnapshot(&sim));
+
+    sim.mal_request(minimum, mother);
+    try std.testing.expectEqualDeep(@as(?Allocation, .{ .start = 1, .len = minimum }), mother.daughter_alloc);
+    try std.testing.expectEqual(@as(u32, 1), mother.errors);
+    try simulationTestPopulation(&sim);
+}
+
+test "simulation: divide fails one copy short and succeeds after one more copy" {
+    var sim: Simulation(birth_check_test_config) = undefined;
+    sim.init();
+    const id = try sim.inoculate(&.{ .mov_iab, .divide, .mov_iab, .divide, .nop_0 }, 0);
+    const mother = &sim.creatures[id].?;
+    // Five cells at a fraction of 0.5 require floor(2.5) = 2 copies.
+    sim.mal_request(5, mother);
+    const allocation = mother.daughter_alloc.?;
+    mother.cpu.ax = allocation.start;
+    mother.cpu.bx = 0;
+    try std.testing.expect(try sim.step());
+    try std.testing.expectEqual(@as(u16, 1), mother.daughter_copies);
+
+    // The rejection keeps the daughter, her count, every free slot, and the next identity.
+    var expected = try simulationTestSnapshot(&sim);
+    expected.time += 1;
+    expected.remaining -= 1;
+    expected.creatures[id].?.ip = 2;
+    expected.creatures[id].?.fl = 1;
+    expected.creatures[id].?.errors = 1;
+    expected.creatures[id].?.executed += 1;
+    try std.testing.expect(try sim.step());
+    try std.testing.expectEqualDeep(expected, try simulationTestSnapshot(&sim));
+
+    // ax has not moved: a second copy to the same cell counts again.
+    try std.testing.expect(try sim.step());
+    try std.testing.expectEqual(@as(u16, 2), mother.daughter_copies);
+
+    const child_slot = sim.free_slots.getLast();
+    const identity = sim.next_organism_id;
+    try std.testing.expect(try sim.step());
+    try simulationTestNewborn(&sim.creatures[child_slot].?, child_slot, identity, allocation, sim.instructions_executed);
+    try std.testing.expectEqual(null, mother.daughter_alloc);
+    try std.testing.expectEqual(@as(u16, 0), mother.daughter_copies);
+    try std.testing.expectEqual(@as(u8, 0), mother.cpu.fl);
+    try std.testing.expectEqual(@as(u32, 1), mother.errors);
+    try simulationTestPopulation(&sim);
+}
+
+test "simulation: only successful copies into the daughter allocation are counted" {
+    // First fit puts the daughter directly after a mother at 0 and directly before a
+    // mother at 6, so both edges of the daughter border the mother's own memory.
+    for ([_]u16{ 0, 6 }) |mother_start| {
+        var sim: Simulation(birth_check_test_config) = undefined;
+        sim.init();
+        const id = try sim.inoculate(&([_]Instruction{.mov_iab} ** 6), mother_start);
+        const mother = &sim.creatures[id].?;
+        const bordering: u16 = if (mother_start == 0) 5 else 6;
+        mother.cpu.bx = mother_start + 1;
+
+        // No daughter yet.
+        mother.cpu.ax = bordering;
+        try std.testing.expect(try sim.step());
+        try std.testing.expectEqual(@as(u16, 0), mother.daughter_copies);
+
+        sim.mal_request(6, mother);
+        const daughter = mother.daughter_alloc.?;
+        try std.testing.expectEqual(@as(u16, if (mother_start == 0) 6 else 0), daughter.start);
+
+        // The mother's own cell next to the daughter.
+        mother.cpu.ax = bordering;
+        try std.testing.expect(try sim.step());
+        try std.testing.expectEqual(@as(u16, 0), mother.daughter_copies);
+        try std.testing.expectEqual(@as(u64, 2), mother.instructions_copied);
+
+        // The daughter's first cell, then her last through an address that wraps.
+        mother.cpu.ax = daughter.start;
+        try std.testing.expect(try sim.step());
+        try std.testing.expectEqual(@as(u16, 1), mother.daughter_copies);
+        mother.cpu.ax = daughter.start + daughter.len - 1 + sim.soup.len;
+        try std.testing.expect(try sim.step());
+        try std.testing.expectEqual(@as(u16, 2), mother.daughter_copies);
+
+        // A denied write to an unowned cell, then a self-copy inside the daughter.
+        mother.cpu.ax = 15;
+        try std.testing.expect(try sim.step());
+        mother.cpu.ax = daughter.start;
+        mother.cpu.bx = daughter.start;
+        try std.testing.expect(try sim.step());
+        try std.testing.expectEqual(@as(u32, 2), mother.errors);
+        try std.testing.expectEqual(@as(u16, 2), mother.daughter_copies);
+        try std.testing.expectEqual(@as(u64, 4), mother.instructions_copied);
+        try simulationTestPopulation(&sim);
+    }
+}
+
+test "simulation: a successful mal resets the daughter copy count and a rejected one keeps it" {
+    var sim: Simulation(birth_check_test_config) = undefined;
+    sim.init();
+    const id = try sim.inoculate(&.{.nop_0}, 0);
+    const mother = &sim.creatures[id].?;
+
+    // Below the minimum, then too large for the soup.
+    mother.daughter_copies = 7;
+    for ([_]u16{ 3, 17 }) |size| {
+        sim.mal_request(size, mother);
+        try std.testing.expectEqual(null, mother.daughter_alloc);
+        try std.testing.expectEqual(@as(u16, 7), mother.daughter_copies);
+    }
+
+    sim.mal_request(4, mother);
+    try std.testing.expect(mother.daughter_alloc != null);
+    try std.testing.expectEqual(@as(u16, 0), mother.daughter_copies);
+
+    // A second request while gestating must not discard progress.
+    mother.daughter_copies = 3;
+    sim.mal_request(4, mother);
+    try std.testing.expectEqual(@as(u32, 3), mother.errors);
+    try std.testing.expectEqual(@as(u16, 3), mother.daughter_copies);
+}
+
+test "simulation: required copies are the floor of daughter length times the fraction" {
+    const cases = .{
+        // The paper's Appendix E creature allocates 72 cells and copies 36.
+        .{ .len = 72, .fraction = 0.5, .required = 36 },
+        .{ .len = 73, .fraction = 0.5, .required = 36 },
+        .{ .len = 72, .fraction = 1.0, .required = 72 },
+        .{ .len = 72, .fraction = 0.0, .required = 0 },
+    };
+    inline for (cases) |case| {
+        const config = comptime blk: {
+            var config = birth_check_test_config;
+            config.soup_size = 256;
+            config.min_copied_fraction = case.fraction;
+            break :blk config;
+        };
+        var sim: Simulation(config) = undefined;
+        sim.init();
+        const id = try sim.inoculate(&.{.nop_0}, 0);
+        const mother = &sim.creatures[id].?;
+        sim.mal_request(case.len, mother);
+
+        if (case.required > 0) {
+            mother.daughter_copies = case.required - 1;
+            sim.divide(mother);
+            try std.testing.expectEqual(@as(u64, 1), sim.next_organism_id);
+            try std.testing.expectEqual(@as(u32, 1), mother.errors);
+        }
+
+        mother.daughter_copies = case.required;
+        sim.divide(mother);
+        try std.testing.expectEqual(@as(u64, 2), sim.next_organism_id);
+        try std.testing.expectEqual(null, mother.daughter_alloc);
+        try simulationTestPopulation(&sim);
+    }
+}
+
+test "simulation: daughter copy count saturates" {
+    var sim: Simulation(birth_check_test_config) = undefined;
+    sim.init();
+    const id = try sim.inoculate(&.{ .mov_iab, .nop_0 }, 0);
+    const mother = &sim.creatures[id].?;
+    sim.mal_request(4, mother);
+    mother.cpu.ax = mother.daughter_alloc.?.start;
+    mother.cpu.bx = 0;
+    mother.daughter_copies = std.math.maxInt(u16);
+    try std.testing.expect(try sim.step());
+    try std.testing.expectEqual(@as(u16, std.math.maxInt(u16)), mother.daughter_copies);
+    try std.testing.expectEqual(@as(u64, 1), mother.instructions_copied);
 }
 
 test "simulation: accumulated errors saturate while fault processing continues" {

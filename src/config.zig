@@ -17,6 +17,8 @@ const Config = struct {
     comptime snapshot_interval: u64 = config_raw.snapshot_interval,
     comptime output_dir: []const u8 = config_raw.output_dir,
     comptime rng_seed: u64 = config_raw.rng_seed,
+    comptime min_creature_size: u16 = config_raw.min_creature_size,
+    comptime min_copied_fraction: f32 = config_raw.min_copied_fraction,
 };
 
 fn validate() Config {
@@ -44,6 +46,14 @@ fn validate() Config {
 
     if (!std.math.isFinite(config.mutation_bit_flip_fraction) or config.mutation_bit_flip_fraction > 1 or config.mutation_bit_flip_fraction < 0) {
         @compileError("Mutation bit flip fraction must be [0, 1].");
+    }
+
+    if (!std.math.isFinite(config.min_copied_fraction) or config.min_copied_fraction < 0 or config.min_copied_fraction > 1) {
+        @compileError("Minimum copied fraction must be finite and in [0, 1]");
+    }
+
+    if (config.min_creature_size > config.soup_size) {
+        @compileError("Minimum creature size cannot be larger than the soup size.");
     }
 
     return config;
@@ -86,6 +96,8 @@ pub const snapshot_interval: u64 = validated.snapshot_interval;
 pub const output_dir: []const u8 = validated.output_dir;
 pub const rng_seed: u64 = validated.rng_seed;
 pub const flaw_interval: u32 = compute_flaw_interval(validated.copy_error_rate, validated.flaw_rate);
+pub const min_creature_size: u16 = validated.min_creature_size;
+pub const min_copied_fraction: f32 = validated.min_copied_fraction;
 
 //
 // AI generated unit tests.

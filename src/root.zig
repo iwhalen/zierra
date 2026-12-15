@@ -24,4 +24,6 @@ pub fn print_config() void {
     std.debug.print("snapshot_interval = {d}\n", .{config.snapshot_interval});
     std.debug.print("output_dir = {s}\n", .{config.output_dir});
     std.debug.print("rng_seed = {d}\n", .{config.rng_seed});
+    std.debug.print("min_creature_size = {d}\n", .{config.min_creature_size});
+    std.debug.print("min_copied_fraction = {d}\n", .{config.min_copied_fraction});
 }

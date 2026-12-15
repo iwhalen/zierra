@@ -27,4 +27,8 @@
     .output_dir = "output",
     // Random seed.
     .rng_seed = 8675309,
+    // Minimum creature size.
+    .min_creature_size = 12,
+    // Minimum amount of an offspring that must be copied before division.
+    .min_copied_fraction = 0.5,
 }

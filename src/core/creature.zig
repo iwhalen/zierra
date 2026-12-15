@@ -15,6 +15,9 @@ pub fn Creature(comptime CpuType: type) type {
         mother_alloc: Allocation,
         daughter_alloc: ?Allocation,
 
+        // Number of instructions copied into the current daughter allocation.
+        daughter_copies: u16 = 0,
+
         errors: u32 = 0,
         instructions_executed: u64 = 0,
         instructions_copied: u64 = 0,
