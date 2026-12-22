@@ -98,6 +98,15 @@ pub const Genebank = struct {
         self.* = undefined;
     }
 
+    pub fn lookup_index(self: *const Self, genotype_id: GenotypeId) ?u16 {
+        const index_list = self.size_to_genotype_idx_list.get(genotype_id.size) orelse return null;
+        const label_idx = number_from_code(genotype_id.code);
+        if (label_idx >= index_list.items.len) {
+            return null;
+        }
+        return index_list.items[label_idx];
+    }
+
     pub fn record_birth(self: *Self, genome: []const Instruction, parent: ?GenotypeId, birth_time: u64) GenebankError!GenotypeId {
         var index: ?u16 = self.genome_to_genotype_idx.get(std.mem.sliceAsBytes(genome));
 
@@ -146,6 +155,11 @@ pub const Genebank = struct {
         record.births += 1;
 
         return record.id;
+    }
+
+    pub fn record_death(self: *Self, departed: GenotypeId) void {
+        const index = self.lookup_index(departed).?;
+        self.genotypes.items[index].live_count -|= 1;
     }
 };
 
@@ -644,4 +658,129 @@ test "record_birth leaves state consistent after an allocation failure" {
         }
         try testing.expect(failures_tested > 0);
     }
+}
+
+test "lookup_index finds registered genotypes and returns null for unknown IDs" {
+    var genebank: Genebank = undefined;
+    genebank.init(testing.allocator);
+    defer genebank.deinit();
+
+    // Empty genebank has no IDs.
+    try testing.expectEqual(null, genebank.lookup_index(.{ .size = 3, .code = "aaa".* }));
+
+    const g3_a = [_]Instruction{ .nop_0, .nop_1, .inc_a };
+    const g3_b = [_]Instruction{ .nop_0, .nop_1, .inc_b };
+    const g4_a = [_]Instruction{ .nop_0, .nop_1, .inc_a, .inc_b };
+    const g3_c = [_]Instruction{ .nop_0, .nop_1, .inc_c };
+
+    const id3_a = try genebank.record_birth(&g3_a, null, 1);
+    const id3_b = try genebank.record_birth(&g3_b, null, 2);
+    const id4_a = try genebank.record_birth(&g4_a, null, 3);
+    const id3_c = try genebank.record_birth(&g3_c, null, 4);
+
+    try testing.expectEqual(@as(?u16, 0), genebank.lookup_index(id3_a));
+    try testing.expectEqual(@as(?u16, 1), genebank.lookup_index(id3_b));
+    try testing.expectEqual(@as(?u16, 2), genebank.lookup_index(id4_a));
+    try testing.expectEqual(@as(?u16, 3), genebank.lookup_index(id3_c));
+
+    // Unknown size class.
+    try testing.expectEqual(null, genebank.lookup_index(.{ .size = 5, .code = "aaa".* }));
+    // Unknown codes within existing size classes must return null instead of panicking.
+    try testing.expectEqual(null, genebank.lookup_index(.{ .size = 3, .code = "aad".* }));
+    try testing.expectEqual(null, genebank.lookup_index(.{ .size = 3, .code = "zzz".* }));
+    try testing.expectEqual(null, genebank.lookup_index(.{ .size = 4, .code = "aab".* }));
+}
+
+test "record_death decrements live_count without altering births or other records" {
+    var genebank: Genebank = undefined;
+    genebank.init(testing.allocator);
+    defer genebank.deinit();
+
+    const g3_a = [_]Instruction{ .nop_0, .nop_1, .inc_a };
+    const g3_b = [_]Instruction{ .nop_0, .nop_1, .inc_b };
+    const g4_a = [_]Instruction{ .nop_0, .nop_1, .inc_a, .inc_b };
+    const parent = GenotypeId{ .size = 80, .code = "aaa".* };
+
+    const id3_a = try genebank.record_birth(&g3_a, parent, 10);
+    _ = try genebank.record_birth(&g3_a, parent, 20);
+    const id3_b = try genebank.record_birth(&g3_b, id3_a, 30);
+    const id4_a = try genebank.record_birth(&g4_a, id3_a, 40);
+
+    genebank.record_death(id3_a);
+
+    const record_a = genebank.genotypes.items[genebank.lookup_index(id3_a).?];
+    try testing.expectEqual(id3_a, record_a.id);
+    try testing.expectEqualSlices(Instruction, &g3_a, record_a.genome);
+    try testing.expectEqual(@as(?GenotypeId, parent), record_a.parent);
+    try testing.expectEqual(10, record_a.origin_time);
+    try testing.expectEqual(1, record_a.live_count);
+    try testing.expectEqual(2, record_a.births);
+    try testing.expectEqual(0, record_a.replications);
+    try testing.expect(!record_a.breeds_true);
+    try testing.expectEqual(null, record_a.first_replication);
+
+    // Other records in the same and different size classes are untouched.
+    const record_b = genebank.genotypes.items[genebank.lookup_index(id3_b).?];
+    try testing.expectEqual(1, record_b.live_count);
+    try testing.expectEqual(1, record_b.births);
+
+    const record_c = genebank.genotypes.items[genebank.lookup_index(id4_a).?];
+    try testing.expectEqual(1, record_c.live_count);
+    try testing.expectEqual(1, record_c.births);
+}
+
+test "record_death keeps extinct records so rebirth reuses the same name" {
+    var genebank: Genebank = undefined;
+    genebank.init(testing.allocator);
+    defer genebank.deinit();
+
+    const genome = [_]Instruction{ .zero, .or1, .shl };
+    const other = [_]Instruction{ .zero, .or1, .inc_a };
+    const first_parent = GenotypeId{ .size = 80, .code = "aaa".* };
+    const later_parent = GenotypeId{ .size = 79, .code = "aab".* };
+
+    const first_id = try genebank.record_birth(&genome, first_parent, 100);
+    genebank.record_death(first_id);
+
+    // Extinct record remains stored and indexed.
+    try testing.expectEqual(1, genebank.genotypes.items.len);
+    try testing.expectEqual(@as(?u16, 0), genebank.lookup_index(first_id));
+    try testing.expectEqual(0, genebank.genotypes.items[0].live_count);
+    try testing.expectEqual(1, genebank.genotypes.items[0].births);
+
+    // A distinct genome of the same size gets the next label, not the extinct one.
+    const other_id = try genebank.record_birth(&other, first_parent, 150);
+    try testing.expectEqual(GenotypeId{ .size = 3, .code = "aab".* }, other_id);
+
+    // Rebirth of the extinct genome reuses its name and keeps its original metadata.
+    const rebirth_id = try genebank.record_birth(&genome, later_parent, 200);
+    try testing.expectEqual(first_id, rebirth_id);
+    try testing.expectEqual(2, genebank.genotypes.items.len);
+    try testing.expectEqual(1, genebank.genotypes.items[0].live_count);
+    try testing.expectEqual(2, genebank.genotypes.items[0].births);
+    try testing.expectEqual(@as(?GenotypeId, first_parent), genebank.genotypes.items[0].parent);
+    try testing.expectEqual(100, genebank.genotypes.items[0].origin_time);
+}
+
+test "record_death saturates live_count at zero when already extinct" {
+    var genebank: Genebank = undefined;
+    genebank.init(testing.allocator);
+    defer genebank.deinit();
+
+    const genome = [_]Instruction{ .nop_0, .nop_1, .inc_a };
+    const id = try genebank.record_birth(&genome, null, 5);
+
+    genebank.record_death(id);
+    try testing.expectEqual(0, genebank.genotypes.items[0].live_count);
+
+    // Extra deaths clamp at zero rather than underflowing.
+    genebank.record_death(id);
+    try testing.expectEqual(0, genebank.genotypes.items[0].live_count);
+    try testing.expectEqual(1, genebank.genotypes.items[0].births);
+
+    // A later rebirth still increments cleanly from zero.
+    const rebirth_id = try genebank.record_birth(&genome, null, 15);
+    try testing.expectEqual(id, rebirth_id);
+    try testing.expectEqual(1, genebank.genotypes.items[0].live_count);
+    try testing.expectEqual(2, genebank.genotypes.items[0].births);
 }

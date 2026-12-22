@@ -1018,7 +1018,7 @@ reports            --> census() / get(id)
   Done when: the label tests pass. Import `genebank.zig` in the `src/root.zig` test block,
   or its tests will not run.
 
-- [ ] **G2. The genebank and births.** Goal: store genomes, deduplicate them by content,
+- [x] **G2. The genebank and births.** Goal: store genomes, deduplicate them by content,
   and name new ones. Nothing calls the genebank yet.
 
   Do:
@@ -1071,8 +1071,8 @@ reports            --> census() / get(id)
 - [ ] **G3. Deaths, replications, and census.** Goal: complete the genebank's bookkeeping.
 
   Do:
-  1. `record_death` decrements `live_count`. The record stays after the count reaches 0,
-     so a genotype that reappears keeps its name.
+  1. `record_death` saturating-decrements `live_count` (clamping at 0). The record stays
+     after the count reaches 0, so a genotype that reappears keeps its name.
   2. `record_replication` increments the mother genotype's `replications`. If
      `first_replication` is null, store the metrics; otherwise leave it alone.
   3. Set `breeds_true` when an offspring's genome equals the mother's stored birth genome.
@@ -1081,15 +1081,15 @@ reports            --> census() / get(id)
   4. `census` lists genotypes with living creatures, sorted with `genotype_id_less_than`. Map
      iteration order is not a deterministic report order.
 
-  An unknown ID, or a death with a `live_count` of 0, is a bug in the caller. Assert it
-  instead of returning an error, so `kill` and `divide` gain no new failure after they
-  start changing state.
+  An unknown ID is a bug in the caller. Assert it instead of returning an error, so
+  `kill` and `divide` gain no new failure after they start changing state. A death when
+  `live_count` is already 0 saturates at 0.
 
   In/Out:
 
   | Item | Inputs | Output / effect |
   | --- | --- | --- |
-  | `record_death` | birth `GenotypeId` | none; `live_count` falls by 1 |
+  | `record_death` | birth `GenotypeId` | none; `live_count` falls by 1, saturating at 0 |
   | `record_replication` | mother's `GenotypeId`, daughter's `GenotypeId`, `ReplicationMetrics` | none; updates the mother's record only |
   | `census` | an allocator | sorted list of `CensusEntry` that the caller frees, or `OutOfMemory` |
 
