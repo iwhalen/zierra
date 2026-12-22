@@ -102,40 +102,18 @@ pub const Genebank = struct {
         var index: ?u16 = self.genome_to_genotype_idx.get(std.mem.sliceAsBytes(genome));
 
         if (index == null) {
-            // New genome. Steps 2-4 can fail with OutOfMemory. If any step fails,
-            // the genebank must leak nothing and give the same answers as before the
-            // call, so pair each change with an `errdefer` to undo it on error.
-
-            // TODO 1: Pick the name.
-            //   - The label number is how many genotypes of this size already exist: the
-            //     length of this size's list in `size_to_genotype_idx_list`, or 0 if it has
-            //     no list. (It is not the genome's length. That is the `size` half of the ID.)
-            //   - Turn the number into a code. If there is no code left, return
-            //     GenotypeLabelsExhausted.
-            //   - Build the GenotypeId from the size and the code.
-            const idx_list = self.size_to_genotype_idx_list.get(@intCast(genome.len)) orelse .empty;
+            const idx_list: std.ArrayList(u16) = self.size_to_genotype_idx_list.get(@intCast(genome.len)) orelse .empty;
             const label_number: u16 = @intCast(idx_list.items.len);
             const code = code_from_number(label_number) orelse return GenebankError.GenotypeLabelsExhausted;
 
             const genotype_id = GenotypeId{
                 .code = code,
-                .size = genome.len,
+                .size = @intCast(genome.len),
             };
 
-            // TODO 2: Copy the genome with `self.allocator`.
-            //   - `genome` is only borrowed: the caller's memory will change later.
-            //   - Add an `errdefer` to free the copy if a later step fails.
             const genome_copy = self.allocator.dupe(Instruction, genome) catch return GenebankError.OutOfMemory;
             errdefer self.allocator.free(genome_copy);
 
-            // TODO 3: Append the new Genotype to `genotypes`.
-            //   - Note its index first (the length of `genotypes` before appending).
-            //   - `genome` is the copy from step 2. `parent` and `origin_time` come from
-            //     the arguments.
-            //   - All counts start at 0, including `live_count` and `births`. Step 5
-            //     counts this birth. `breeds_true` is false, and there is no first
-            //     replication yet.
-            //   - Add an `errdefer` to pop it back off if a later step fails.
             const genotype = Genotype{
                 .id = genotype_id,
                 .genome = genome_copy,
@@ -148,20 +126,10 @@ pub const Genebank = struct {
                 .first_replication = null,
             };
 
+            index = @as(u16, @intCast(self.genotypes.items.len));
             self.genotypes.append(self.allocator, genotype) catch return GenebankError.OutOfMemory;
             errdefer _ = self.genotypes.pop();
 
-            index = @as(u16, @intCast(self.genotypes.items.len)) - 1;
-
-            // TODO 4: Make the record findable in both maps.
-            //   - By content: put genome bytes -> index in `genome_to_genotype_idx`. The key
-            //     must be the bytes of the copy from step 2, not of the caller's `genome`.
-            //     Add an `errdefer` to remove this key if the next step fails.
-            //   - By name: look up or insert an empty list for this size in
-            //     `size_to_genotype_idx_list` (see `getOrPut`), then append the index to
-            //     that list. Its position there is the label number from step 1.
-            //   - Since appending to this size's list is the last step that can fail, it
-            //     needs no `errdefer` (leaving an empty list in the map on failure is fine).
             const genome_bytes = std.mem.sliceAsBytes(genome_copy);
             try self.genome_to_genotype_idx.put(genome_bytes, index.?);
             errdefer _ = self.genome_to_genotype_idx.remove(genome_bytes);
@@ -173,16 +141,10 @@ pub const Genebank = struct {
             try entry.value_ptr.append(self.allocator, index.?);
         }
 
-        // TODO 5: Count the birth. This runs for new and known genomes alike.
-        //   - Get a pointer to the record. A plain `const record = genotypes.items[i]` is
-        //     a copy, so changing it would not change the genebank.
-        //   - Add 1 to `live_count` and to `births`.
-        //   - Leave `parent` and `origin_time` alone: they describe the first birth only.
         const record = &self.genotypes.items[index.?];
         record.live_count += 1;
         record.births += 1;
 
-        // TODO 6: Return the record's ID.
         return record.id;
     }
 };
@@ -355,4 +317,331 @@ test "deinit frees the list owned by each size class" {
     }
 
     genebank.deinit();
+}
+
+fn genome_from_index(index: usize) [3]Instruction {
+    return .{
+        @enumFromInt(@as(u8, @intCast(index % 32))),
+        @enumFromInt(@as(u8, @intCast((index / 32) % 32))),
+        @enumFromInt(@as(u8, @intCast((index / 1024) % 32))),
+    };
+}
+
+test "record_birth stores a new genome with initial counts and metadata" {
+    var genebank: Genebank = undefined;
+    genebank.init(testing.allocator);
+    defer genebank.deinit();
+
+    const genome = [_]Instruction{ .nop_0, .nop_1, .inc_a };
+    const parent = GenotypeId{ .size = 80, .code = "aaa".* };
+
+    const id = try genebank.record_birth(&genome, parent, 42);
+
+    const expected_id = GenotypeId{ .size = 3, .code = "aaa".* };
+    try testing.expectEqual(expected_id, id);
+    try testing.expectEqual(1, genebank.genotypes.items.len);
+    try testing.expectEqual(1, genebank.genome_to_genotype_idx.count());
+
+    const record = genebank.genotypes.items[0];
+    try testing.expectEqual(expected_id, record.id);
+    try testing.expectEqualSlices(Instruction, &genome, record.genome);
+    try testing.expectEqual(@as(?GenotypeId, parent), record.parent);
+    try testing.expectEqual(42, record.origin_time);
+    try testing.expectEqual(1, record.live_count);
+    try testing.expectEqual(1, record.births);
+    try testing.expectEqual(0, record.replications);
+    try testing.expect(!record.breeds_true);
+    try testing.expectEqual(null, record.first_replication);
+
+    try testing.expectEqual(@as(?u16, 0), genebank.genome_to_genotype_idx.get(std.mem.sliceAsBytes(&genome)));
+    const size_list = genebank.size_to_genotype_idx_list.get(3) orelse return error.UnexpectedNull;
+    try testing.expectEqualSlices(u16, &.{0}, size_list.items);
+}
+
+test "record_birth deduplicates an identical genome and counts each birth" {
+    var genebank: Genebank = undefined;
+    genebank.init(testing.allocator);
+    defer genebank.deinit();
+
+    const genome = [_]Instruction{ .zero, .or1, .shl };
+
+    const first_id = try genebank.record_birth(&genome, null, 10);
+    const second_id = try genebank.record_birth(&genome, null, 20);
+
+    try testing.expectEqual(first_id, second_id);
+    try testing.expectEqual(1, genebank.genotypes.items.len);
+    try testing.expectEqual(1, genebank.genome_to_genotype_idx.count());
+
+    const size_list = genebank.size_to_genotype_idx_list.get(3) orelse return error.UnexpectedNull;
+    try testing.expectEqualSlices(u16, &.{0}, size_list.items);
+
+    const record = genebank.genotypes.items[0];
+    try testing.expectEqual(2, record.live_count);
+    try testing.expectEqual(2, record.births);
+    try testing.expectEqual(0, record.replications);
+    try testing.expect(!record.breeds_true);
+    try testing.expectEqual(null, record.first_replication);
+}
+
+test "record_birth keeps the first parent and origin time on repeat births" {
+    var genebank: Genebank = undefined;
+    genebank.init(testing.allocator);
+    defer genebank.deinit();
+
+    const first_parent = GenotypeId{ .size = 80, .code = "aaa".* };
+    const second_parent = GenotypeId{ .size = 79, .code = "aab".* };
+
+    // Null first parent must stay null when a later birth has a parent.
+    const inoculated = [_]Instruction{ .nop_0, .nop_1 };
+    _ = try genebank.record_birth(&inoculated, null, 0);
+    _ = try genebank.record_birth(&inoculated, first_parent, 500);
+
+    try testing.expectEqual(null, genebank.genotypes.items[0].parent);
+    try testing.expectEqual(0, genebank.genotypes.items[0].origin_time);
+    try testing.expectEqual(2, genebank.genotypes.items[0].live_count);
+    try testing.expectEqual(2, genebank.genotypes.items[0].births);
+
+    // Non-null first parent must not be overwritten by a different later parent.
+    const mutant = [_]Instruction{ .nop_1, .nop_0 };
+    _ = try genebank.record_birth(&mutant, first_parent, 123);
+    _ = try genebank.record_birth(&mutant, second_parent, 999);
+
+    try testing.expectEqual(@as(?GenotypeId, first_parent), genebank.genotypes.items[1].parent);
+    try testing.expectEqual(123, genebank.genotypes.items[1].origin_time);
+    try testing.expectEqual(2, genebank.genotypes.items[1].live_count);
+    try testing.expectEqual(2, genebank.genotypes.items[1].births);
+}
+
+test "record_birth assigns sequential codes within each size class independently" {
+    var genebank: Genebank = undefined;
+    genebank.init(testing.allocator);
+    defer genebank.deinit();
+
+    const g3_a = [_]Instruction{ .nop_0, .nop_1, .inc_a };
+    const g3_b = [_]Instruction{ .nop_0, .nop_1, .inc_b };
+    const g4_a = [_]Instruction{ .nop_0, .nop_1, .inc_a, .inc_b };
+    const g2_a = [_]Instruction{ .nop_0, .nop_1 };
+    const g3_c = [_]Instruction{ .nop_0, .nop_1, .inc_c };
+
+    try testing.expectEqual(GenotypeId{ .size = 3, .code = "aaa".* }, try genebank.record_birth(&g3_a, null, 1));
+    try testing.expectEqual(GenotypeId{ .size = 3, .code = "aab".* }, try genebank.record_birth(&g3_b, null, 2));
+    try testing.expectEqual(GenotypeId{ .size = 4, .code = "aaa".* }, try genebank.record_birth(&g4_a, null, 3));
+    try testing.expectEqual(GenotypeId{ .size = 2, .code = "aaa".* }, try genebank.record_birth(&g2_a, null, 4));
+    try testing.expectEqual(GenotypeId{ .size = 3, .code = "aac".* }, try genebank.record_birth(&g3_c, null, 5));
+
+    try testing.expectEqual(5, genebank.genotypes.items.len);
+    try testing.expectEqualSlices(u16, &.{ 0, 1, 4 }, genebank.size_to_genotype_idx_list.get(3).?.items);
+    try testing.expectEqualSlices(u16, &.{2}, genebank.size_to_genotype_idx_list.get(4).?.items);
+    try testing.expectEqualSlices(u16, &.{3}, genebank.size_to_genotype_idx_list.get(2).?.items);
+}
+
+test "record_birth copies the genome so caller buffer changes do not affect it" {
+    var genebank: Genebank = undefined;
+    genebank.init(testing.allocator);
+    defer genebank.deinit();
+
+    var caller_buf = [_]Instruction{ .nop_0, .nop_1, .inc_a };
+    const original = caller_buf;
+
+    const first_id = try genebank.record_birth(&caller_buf, null, 1);
+    try testing.expectEqual(GenotypeId{ .size = 3, .code = "aaa".* }, first_id);
+
+    // Overwrite the caller's buffer after the call.
+    caller_buf[1] = .dec_c;
+
+    // The stored genome must be unchanged.
+    try testing.expectEqualSlices(Instruction, &original, genebank.genotypes.items[0].genome);
+
+    // Looking up the original sequence must still match the first record (proving the
+    // map key points to the genebank's owned copy, not `caller_buf`).
+    const repeat_id = try genebank.record_birth(&original, null, 2);
+    try testing.expectEqual(first_id, repeat_id);
+    try testing.expectEqual(1, genebank.genotypes.items.len);
+    try testing.expectEqual(2, genebank.genotypes.items[0].live_count);
+    try testing.expectEqual(2, genebank.genotypes.items[0].births);
+
+    // The mutated buffer is now a distinct genome.
+    const second_id = try genebank.record_birth(&caller_buf, null, 3);
+    try testing.expectEqual(GenotypeId{ .size = 3, .code = "aab".* }, second_id);
+    try testing.expectEqual(2, genebank.genotypes.items.len);
+}
+
+test "record_birth still finds earlier records after collections grow" {
+    var genebank: Genebank = undefined;
+    genebank.init(testing.allocator);
+    defer genebank.deinit();
+
+    const count = 200;
+    var expected_ids: [count]GenotypeId = undefined;
+
+    for (0..count) |i| {
+        const genome = genome_from_index(i);
+        expected_ids[i] = try genebank.record_birth(&genome, null, i);
+    }
+
+    try testing.expectEqual(count, genebank.genotypes.items.len);
+
+    // Re-record genomes from the start, middle, and end after multiple reallocations.
+    for ([_]usize{ 0, count / 2, count - 1 }) |i| {
+        const genome = genome_from_index(i);
+        const id = try genebank.record_birth(&genome, null, count + i);
+        try testing.expectEqual(expected_ids[i], id);
+        try testing.expectEqual(2, genebank.genotypes.items[i].live_count);
+        try testing.expectEqual(2, genebank.genotypes.items[i].births);
+    }
+
+    try testing.expectEqual(count, genebank.genotypes.items.len);
+    try testing.expectEqual(1, genebank.genotypes.items[1].live_count);
+    try testing.expectEqual(1, genebank.genotypes.items[1].births);
+}
+
+test "record_birth rejects new genomes once a size class exhausts 17576 labels" {
+    var genebank: Genebank = undefined;
+    genebank.init(testing.allocator);
+    defer genebank.deinit();
+
+    const max_labels = 17576;
+
+    for (0..max_labels) |i| {
+        const genome = genome_from_index(i);
+        const id = try genebank.record_birth(&genome, null, i);
+        if (i == 0) {
+            try testing.expectEqual(GenotypeId{ .size = 3, .code = "aaa".* }, id);
+        } else if (i == max_labels - 1) {
+            try testing.expectEqual(GenotypeId{ .size = 3, .code = "zzz".* }, id);
+        }
+    }
+
+    // One more distinct genome of the full size class must fail and change nothing.
+    const overflow_genome = genome_from_index(max_labels);
+    try testing.expectError(
+        GenebankError.GenotypeLabelsExhausted,
+        genebank.record_birth(&overflow_genome, null, max_labels),
+    );
+    try testing.expectEqual(max_labels, genebank.genotypes.items.len);
+    try testing.expectEqual(max_labels, genebank.genome_to_genotype_idx.count());
+    try testing.expectEqual(max_labels, genebank.size_to_genotype_idx_list.get(3).?.items.len);
+
+    // A known genome of the full size class still succeeds.
+    const known_genome = genome_from_index(0);
+    const repeat_id = try genebank.record_birth(&known_genome, null, max_labels + 1);
+    try testing.expectEqual(GenotypeId{ .size = 3, .code = "aaa".* }, repeat_id);
+    try testing.expectEqual(2, genebank.genotypes.items[0].live_count);
+    try testing.expectEqual(2, genebank.genotypes.items[0].births);
+
+    // A new genome of a different size class still succeeds.
+    const other_size = [_]Instruction{ .nop_0, .nop_1 };
+    const other_id = try genebank.record_birth(&other_size, null, max_labels + 2);
+    try testing.expectEqual(GenotypeId{ .size = 2, .code = "aaa".* }, other_id);
+    try testing.expectEqual(max_labels + 1, genebank.genotypes.items.len);
+}
+
+test "record_birth leaks nothing on any allocation failure" {
+    const scenario = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var genebank: Genebank = undefined;
+            genebank.init(allocator);
+            defer genebank.deinit();
+
+            const first = genome_from_index(0);
+            const first_id = try genebank.record_birth(&first, null, 1);
+            // Repeat birth (no new record).
+            _ = try genebank.record_birth(&first, first_id, 2);
+
+            // More genomes of the same size to exercise list and map growth.
+            for (1..10) |i| {
+                const g = genome_from_index(i);
+                _ = try genebank.record_birth(&g, first_id, 2 + i);
+            }
+
+            // A second size class.
+            const other = [_]Instruction{ .nop_0, .nop_1, .inc_a, .inc_b };
+            _ = try genebank.record_birth(&other, first_id, 20);
+        }
+    }.run;
+
+    try testing.checkAllAllocationFailures(testing.allocator, scenario, .{});
+}
+
+test "record_birth leaves state consistent after an allocation failure" {
+    const existing = [_]Instruction{ .nop_0, .nop_1 };
+    const candidate = [_]Instruction{ .inc_a, .inc_b, .inc_c };
+
+    // Case 1: fail at each allocation point of the very first birth (covers dupe,
+    // genotypes append, both hash maps, and the new size list).
+    {
+        var failures_tested: usize = 0;
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            var failing = testing.FailingAllocator.init(testing.allocator, .{
+                .fail_index = fail_index,
+            });
+            var genebank: Genebank = undefined;
+            genebank.init(failing.allocator());
+            defer genebank.deinit();
+
+            if (genebank.record_birth(&candidate, null, 10)) |id| {
+                try testing.expectEqual(GenotypeId{ .size = 3, .code = "aaa".* }, id);
+                break;
+            } else |err| {
+                try testing.expectEqual(GenebankError.OutOfMemory, err);
+                failures_tested += 1;
+
+                try testing.expectEqual(0, genebank.genotypes.items.len);
+                try testing.expectEqual(0, genebank.genome_to_genotype_idx.count());
+                if (genebank.size_to_genotype_idx_list.get(3)) |list| {
+                    try testing.expectEqual(0, list.items.len);
+                }
+
+                // Once memory is available again, retrying must still receive `aaa`.
+                failing.fail_index = std.math.maxInt(usize);
+                const retry_id = try genebank.record_birth(&candidate, null, 10);
+                try testing.expectEqual(GenotypeId{ .size = 3, .code = "aaa".* }, retry_id);
+                try testing.expectEqual(1, genebank.genotypes.items.len);
+            }
+        }
+        try testing.expect(failures_tested >= 4);
+    }
+
+    // Case 2: fail during a later birth while an earlier record already exists.
+    {
+        var failures_tested: usize = 0;
+        var fail_offset: usize = 0;
+        while (true) : (fail_offset += 1) {
+            var failing = testing.FailingAllocator.init(testing.allocator, .{});
+            var genebank: Genebank = undefined;
+            genebank.init(failing.allocator());
+            defer genebank.deinit();
+
+            const existing_id = try genebank.record_birth(&existing, null, 5);
+            failing.fail_index = failing.alloc_index + fail_offset;
+
+            if (genebank.record_birth(&candidate, existing_id, 20)) |id| {
+                try testing.expectEqual(GenotypeId{ .size = 3, .code = "aaa".* }, id);
+                break;
+            } else |err| {
+                try testing.expectEqual(GenebankError.OutOfMemory, err);
+                failures_tested += 1;
+
+                // Prior state must be untouched and still usable without allocating.
+                try testing.expectEqual(1, genebank.genotypes.items.len);
+                try testing.expectEqual(1, genebank.genome_to_genotype_idx.count());
+                try testing.expectEqual(null, genebank.genome_to_genotype_idx.get(std.mem.sliceAsBytes(&candidate)));
+                try testing.expectEqual(1, genebank.genotypes.items[0].live_count);
+                try testing.expectEqual(1, genebank.genotypes.items[0].births);
+
+                const repeat_id = try genebank.record_birth(&existing, existing_id, 25);
+                try testing.expectEqual(existing_id, repeat_id);
+                try testing.expectEqual(2, genebank.genotypes.items[0].live_count);
+                try testing.expectEqual(2, genebank.genotypes.items[0].births);
+
+                // Retrying the failed birth after lifting the failure gets the first label.
+                failing.fail_index = std.math.maxInt(usize);
+                const retry_id = try genebank.record_birth(&candidate, existing_id, 30);
+                try testing.expectEqual(GenotypeId{ .size = 3, .code = "aaa".* }, retry_id);
+                try testing.expectEqual(2, genebank.genotypes.items.len);
+            }
+        }
+        try testing.expect(failures_tested > 0);
+    }
 }
