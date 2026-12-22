@@ -161,6 +161,22 @@ pub const Genebank = struct {
         const index = self.lookup_index(departed).?;
         self.genotypes.items[index].live_count -|= 1;
     }
+
+    pub fn record_replication(self: *Self, mother: GenotypeId, daughter: GenotypeId, metrics: ReplicationMetrics) void {
+        const mother_index = self.lookup_index(mother).?;
+        var mother_record = &self.genotypes.items[mother_index];
+        mother_record.replications +|= 1;
+
+        const daughter_index = self.lookup_index(daughter).?;
+
+        if (mother_record.first_replication == null) {
+            mother_record.first_replication = metrics;
+        }
+
+        if (mother_index == daughter_index) {
+            mother_record.breeds_true = true;
+        }
+    }
 };
 
 //
@@ -783,4 +799,180 @@ test "record_death saturates live_count at zero when already extinct" {
     try testing.expectEqual(id, rebirth_id);
     try testing.expectEqual(1, genebank.genotypes.items[0].live_count);
     try testing.expectEqual(2, genebank.genotypes.items[0].births);
+}
+
+test "record_replication updates mother record for an identical daughter" {
+    var genebank: Genebank = undefined;
+    genebank.init(testing.allocator);
+    defer genebank.deinit();
+
+    const g_mother = [_]Instruction{ .nop_0, .nop_1, .inc_a };
+    const g_other = [_]Instruction{ .nop_0, .nop_1, .inc_b };
+    const parent = GenotypeId{ .size = 80, .code = "aaa".* };
+
+    const mother_id = try genebank.record_birth(&g_mother, parent, 10);
+    const other_id = try genebank.record_birth(&g_other, parent, 20);
+    const daughter_id = try genebank.record_birth(&g_mother, mother_id, 30);
+
+    const metrics = ReplicationMetrics{
+        .instructions = 839,
+        .errors = 2,
+        .copies = 80,
+    };
+    genebank.record_replication(mother_id, daughter_id, metrics);
+
+    const mother_record = genebank.genotypes.items[genebank.lookup_index(mother_id).?];
+    try testing.expectEqual(mother_id, mother_record.id);
+    try testing.expectEqualSlices(Instruction, &g_mother, mother_record.genome);
+    try testing.expectEqual(@as(?GenotypeId, parent), mother_record.parent);
+    try testing.expectEqual(10, mother_record.origin_time);
+    try testing.expectEqual(2, mother_record.live_count);
+    try testing.expectEqual(2, mother_record.births);
+    try testing.expectEqual(1, mother_record.replications);
+    try testing.expect(mother_record.breeds_true);
+    try testing.expectEqual(@as(?ReplicationMetrics, metrics), mother_record.first_replication);
+
+    // Unrelated genotypes are untouched.
+    const other_record = genebank.genotypes.items[genebank.lookup_index(other_id).?];
+    try testing.expectEqual(1, other_record.live_count);
+    try testing.expectEqual(1, other_record.births);
+    try testing.expectEqual(0, other_record.replications);
+    try testing.expect(!other_record.breeds_true);
+    try testing.expectEqual(null, other_record.first_replication);
+}
+
+test "record_replication updates only the mother when the daughter is mutated" {
+    var genebank: Genebank = undefined;
+    genebank.init(testing.allocator);
+    defer genebank.deinit();
+
+    const g_mother = [_]Instruction{ .nop_0, .nop_1, .inc_a };
+    const g_same_size = [_]Instruction{ .nop_0, .nop_1, .inc_b };
+    const g_other_size = [_]Instruction{ .nop_0, .nop_1, .inc_a, .inc_b };
+
+    const mother_id = try genebank.record_birth(&g_mother, null, 10);
+    const same_size_id = try genebank.record_birth(&g_same_size, mother_id, 20);
+    const other_size_id = try genebank.record_birth(&g_other_size, mother_id, 30);
+
+    const first_metrics = ReplicationMetrics{
+        .instructions = 500,
+        .errors = 1,
+        .copies = 3,
+    };
+    const second_metrics = ReplicationMetrics{
+        .instructions = 600,
+        .errors = 4,
+        .copies = 4,
+    };
+
+    genebank.record_replication(mother_id, same_size_id, first_metrics);
+
+    const mother_after_first = genebank.genotypes.items[genebank.lookup_index(mother_id).?];
+    try testing.expectEqual(1, mother_after_first.replications);
+    try testing.expect(!mother_after_first.breeds_true);
+    try testing.expectEqual(@as(?ReplicationMetrics, first_metrics), mother_after_first.first_replication);
+
+    const same_size_record = genebank.genotypes.items[genebank.lookup_index(same_size_id).?];
+    try testing.expectEqual(1, same_size_record.live_count);
+    try testing.expectEqual(1, same_size_record.births);
+    try testing.expectEqual(0, same_size_record.replications);
+    try testing.expect(!same_size_record.breeds_true);
+    try testing.expectEqual(null, same_size_record.first_replication);
+
+    genebank.record_replication(mother_id, other_size_id, second_metrics);
+
+    const mother_after_second = genebank.genotypes.items[genebank.lookup_index(mother_id).?];
+    try testing.expectEqual(2, mother_after_second.replications);
+    try testing.expect(!mother_after_second.breeds_true);
+    try testing.expectEqual(@as(?ReplicationMetrics, first_metrics), mother_after_second.first_replication);
+
+    const other_size_record = genebank.genotypes.items[genebank.lookup_index(other_size_id).?];
+    try testing.expectEqual(1, other_size_record.live_count);
+    try testing.expectEqual(1, other_size_record.births);
+    try testing.expectEqual(0, other_size_record.replications);
+    try testing.expect(!other_size_record.breeds_true);
+    try testing.expectEqual(null, other_size_record.first_replication);
+}
+
+test "record_replication keeps first_replication metrics across later replications" {
+    var genebank: Genebank = undefined;
+    genebank.init(testing.allocator);
+    defer genebank.deinit();
+
+    const genome = [_]Instruction{ .zero, .or1, .shl };
+    const id = try genebank.record_birth(&genome, null, 0);
+
+    const first_metrics = ReplicationMetrics{
+        .instructions = 100,
+        .errors = 0,
+        .copies = 3,
+    };
+    const second_metrics = ReplicationMetrics{
+        .instructions = 250,
+        .errors = 5,
+        .copies = 6,
+    };
+    const third_metrics = ReplicationMetrics{
+        .instructions = 400,
+        .errors = 9,
+        .copies = 9,
+    };
+
+    genebank.record_replication(id, id, first_metrics);
+    genebank.record_replication(id, id, second_metrics);
+    genebank.record_replication(id, id, third_metrics);
+
+    const record = genebank.genotypes.items[genebank.lookup_index(id).?];
+    try testing.expectEqual(3, record.replications);
+    try testing.expect(record.breeds_true);
+    try testing.expectEqual(@as(?ReplicationMetrics, first_metrics), record.first_replication);
+}
+
+test "record_replication sets breeds_true on an identical daughter and never clears it" {
+    var genebank: Genebank = undefined;
+    genebank.init(testing.allocator);
+    defer genebank.deinit();
+
+    const g_mother = [_]Instruction{ .nop_0, .nop_1, .inc_a };
+    const g_mutant = [_]Instruction{ .nop_0, .nop_1, .dec_c };
+
+    const mother_id = try genebank.record_birth(&g_mother, null, 1);
+    const mutant_id = try genebank.record_birth(&g_mutant, mother_id, 2);
+
+    const m1 = ReplicationMetrics{ .instructions = 111, .errors = 1, .copies = 3 };
+    const m2 = ReplicationMetrics{ .instructions = 222, .errors = 0, .copies = 3 };
+    const m3 = ReplicationMetrics{ .instructions = 333, .errors = 2, .copies = 3 };
+
+    // First offspring is mutated: records first_replication, but does not breed true.
+    genebank.record_replication(mother_id, mutant_id, m1);
+    {
+        const record = genebank.genotypes.items[genebank.lookup_index(mother_id).?];
+        try testing.expectEqual(1, record.replications);
+        try testing.expect(!record.breeds_true);
+        try testing.expectEqual(@as(?ReplicationMetrics, m1), record.first_replication);
+    }
+
+    // Second offspring is identical: sets breeds_true, keeps first replication's metrics.
+    genebank.record_replication(mother_id, mother_id, m2);
+    {
+        const record = genebank.genotypes.items[genebank.lookup_index(mother_id).?];
+        try testing.expectEqual(2, record.replications);
+        try testing.expect(record.breeds_true);
+        try testing.expectEqual(@as(?ReplicationMetrics, m1), record.first_replication);
+    }
+
+    // Third offspring is mutated again: breeds_true remains true.
+    genebank.record_replication(mother_id, mutant_id, m3);
+    {
+        const record = genebank.genotypes.items[genebank.lookup_index(mother_id).?];
+        try testing.expectEqual(3, record.replications);
+        try testing.expect(record.breeds_true);
+        try testing.expectEqual(@as(?ReplicationMetrics, m1), record.first_replication);
+    }
+
+    // The mutated daughter's record was never modified by the mother's replications.
+    const mutant_record = genebank.genotypes.items[genebank.lookup_index(mutant_id).?];
+    try testing.expectEqual(0, mutant_record.replications);
+    try testing.expect(!mutant_record.breeds_true);
+    try testing.expectEqual(null, mutant_record.first_replication);
 }
