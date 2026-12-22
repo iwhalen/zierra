@@ -7,6 +7,7 @@ test {
     _ = Simulation;
     _ = config;
     _ = @import("sim/mutation.zig");
+    _ = @import("sim/genebank.zig");
 }
 
 /// Prints each validated configuration value to stderr for debugging.

@@ -631,7 +631,7 @@ Useful Ziglings:
 
 Goal: extend the deterministic core with mutation, then genotype tracking/statistics,
 then ordered organism events. Work in this order: Mutation 4A (M1–M5), Birth Checks
-(B1), Genebank, Lineage, then Mutation Parity 4B (M6–M7), which needs genebank statistics.
+(B1), Genebank (G1–G4), Lineage, then Mutation Parity 4B (M6–M7), which needs genebank statistics.
 Module paths other than `src/sim/mutation.zig` are proposed additions.
 
 #### Mutation (`src/sim/mutation.zig`)
@@ -938,33 +938,254 @@ are reported out through `ExecResult` while flaws are passed into the CPU.
 
 #### Genebank and Statistics (`src/sim/genebank.zig`)
 
-- [ ] Register genomes at successful inoculation and division using owned copies.
-  A creature's genome is its whole mother allocation, as in the paper, where a
-  creature's size is the size of its allocated block. Deduplicate by instruction
-  content; if using hashes, compare content after a hash match. Register births during
-  `divide`, before the same step's cosmic trial.
-- [ ] Reuse `GenotypeId` and its size/three-letter representation. Allocate base-26
-  labels per size class (`0080aaa`, `0080aab`, ...); report exhaustion after `zzz`.
-  Store the creature's birth genotype separately from `parent_genotype`, which comes
-  from the reproducing parent's birth genotype. The initial ancestor has no parent.
-- [ ] Track live census by birth genotype, origin time, and actual successful
-  replications. Keep first-replication measurements optional until replication occurs;
-  use the existing instruction/error/copy counters. Set `breeds_true` when offspring
-  instructions equal the parent's stored birth genome.
-- [ ] Integrate registration and census updates into the existing lifecycle methods.
-  Keep census totals consistent through division, death, and slot reuse; sort reported
-  census entries by genotype label for deterministic output.
+The genebank is a catalogue of every distinct genome that has been born. At each birth it
+answers "have I seen this exact instruction sequence before?" and returns a name such as
+`0080aaa`. It also counts how many creatures of each genotype are alive.
 
-Birth genotype is historical identity: later cosmic changes to living code do not
-reclassify it. The same genotype can arise from different parents; actual organism
-parentage belongs in lineage events. Naming each birth genotype immediately is a Zierra
-simplification of the paper's replication-qualified genebank policy.
+Rules that apply to every step:
 
-Historical genomes can outlive creatures and accumulate beyond the fixed pool's capacity.
-Introduce an explicit host allocator and cleanup lifetime for the genebank. Surface
-allocation failures as host errors, preserving lifecycle consistency; do not turn them
-into VM faults. Test deduplication, distinct equal-size genomes, label exhaustion,
-different parents, breeds-true detection, census updates, and failure cleanup.
+- **Genome.** A creature's genome is its whole mother allocation, as in the paper, where a
+  creature's size is the size of its allocated block.
+- **Birth genotype is historical identity.** Later cosmic changes to living code do not
+  reclassify a creature. Its death is counted against the genotype it was born with.
+- **Parents.** The same genotype can arise from different parents. The genebank records
+  only the first one; actual organism parentage belongs in lineage events.
+- **Naming.** Every birth genotype is named immediately. This is a Zierra simplification:
+  the paper names a genotype only after it replicates twice, with at least one identical
+  offspring.
+- **Ownership.** Genomes outlive creatures and can accumulate beyond the fixed pool's
+  capacity, so the genebank uses a host allocator and owns a copy of each genome.
+- **Errors.** Running out of memory or labels is a host error that stops the run, not a
+  VM fault. It never sets `fl` or increments a creature's errors.
+- **Boundaries.** `genebank.zig` takes instruction slices and plain values. It does not
+  import the simulation, so its tests need no soup. It draws no randomness.
+
+Data structures:
+
+| Type | Fields | Purpose |
+| --- | --- | --- |
+| `GenotypeId` (exists in `creature.zig`) | `size`, `code` | The name: `0080aaa` |
+| `Genotype` | `id`, owned `genome`, `parent: ?GenotypeId`, `origin_time`, `live_count`, `births`, `replications`, `breeds_true`, `first_replication: ?ReplicationMetrics` | One permanent record per distinct genome |
+| `ReplicationMetrics` | `instructions`, `errors`, `copies` | What the first replication cost (the paper's "metabolic" data) |
+| `CensusEntry` | `id`, `live_count` | One row of a population report |
+| `Genebank` | allocator, plus the three collections below | Owns all records |
+
+`Genebank` needs to find a record in two ways, by content and by name:
+
+```text
+genotypes:                 growable list of Genotype, in order of first appearance
+genome_to_genotype_idx:    map from genome content -> index into genotypes
+size_to_genotype_idx_list: map from size -> list of indexes into genotypes, in label order
+```
+
+The position in a size class's list is the label number, so the list gives both the next
+free label (its length) and lookup by name. Store indexes rather than pointers: growing
+`genotypes` can move every record. `genome_to_genotype_idx` keys can borrow each record's
+`genome` slice, because that is a separate allocation that does not move when `genotypes`
+grows.
+
+How the pieces connect:
+
+```text
+inoculate / divide --> record_birth(genome, parent, time) --> GenotypeId, stored in creature
+divide             --> record_replication(mother, daughter, metrics)
+kill               --> record_death(creature's birth genotype)
+reports            --> census() / get(id)
+```
+
+- [x] **G1. Genotype labels.** Goal: convert between a label number and its three-letter
+  code, and put names in order. These are pure functions with no allocation.
+
+  Do:
+  1. Treat the code as a three-digit base-26 number, where `a` is 0 and the last letter
+     is the ones digit. There are `26^3 = 17,576` labels per size class.
+  2. Order `GenotypeId`s by numeric size, then by code. Do not sort the formatted text:
+     `{d:0>4}` pads to four digits, so sizes of 10,000 and up would sort incorrectly.
+
+  In/Out:
+
+  | Item | Inputs | Output / effect |
+  | --- | --- | --- |
+  | `code_from_number` | label number | three-letter code, or null past `zzz` |
+  | `number_from_code` | three-letter code | label number |
+  | `genotype_id_less_than` | two `GenotypeId`s | true if the first sorts before the second |
+
+  Test:
+  - 0, 1, 25, 26, and 17,575 give `aaa`, `aab`, `aaz`, `aba`, and `zzz`; 17,576 gives null.
+  - Every valid number survives a round trip.
+  - `0079zzz` sorts before `0080aaa`, and size 9,999 before size 10,000.
+
+  Done when: the label tests pass. Import `genebank.zig` in the `src/root.zig` test block,
+  or its tests will not run.
+
+- [ ] **G2. The genebank and births.** Goal: store genomes, deduplicate them by content,
+  and name new ones. Nothing calls the genebank yet.
+
+  Do:
+  1. Add the types above. `deinit` frees every genome, every size class's list, and the
+     collections themselves.
+  2. Implement `record_birth`:
+
+     ```text
+     index = genome_to_genotype_idx lookup of genome
+     if not found:
+         label = length of this size's list, as a code    # error if past zzz
+         reserve space for one more entry in all three collections
+         copy the genome                                  # last step that can fail
+         add the record and index it; live_count = births = 0
+     record.live_count += 1
+     record.births += 1
+     return record.id
+     ```
+
+     Finish every step that can fail before changing anything visible. After a failure,
+     the genebank must give the same answers as before the call, and leak nothing.
+
+  For `genome_to_genotype_idx`, `Instruction` is an `enum(u8)`, so `std.mem.sliceAsBytes`
+  can view a genome as bytes and a string-keyed map can hash it. That map compares content
+  after a hash match, so two genomes with the same hash stay distinct. `AutoHashMap` rejects
+  slice keys; read the error message in `reference/std/hash_map.zig` to see why.
+
+  In/Out:
+
+  | Item | Inputs | Output / effect |
+  | --- | --- | --- |
+  | `init` | host allocator | an empty `Genebank` |
+  | `deinit` | the genebank | frees everything it owns |
+  | `record_birth` | non-empty genome slice (borrowed for the call), `parent: ?GenotypeId`, birth time | `GenotypeId`, or `OutOfMemory` / `GenotypeLabelsExhausted`; adds a record if the genome is new and counts one birth |
+  | `get` | `GenotypeId` | read-only `Genotype` pointer, or null if unknown; valid only until the next `record_birth` |
+
+  Test (with `std.testing.allocator`, which reports leaks):
+  - The same genome twice gives the same ID, one record, and a count of 2.
+  - Different genomes of equal size get `aaa` then `aab`. A different size starts again
+    at `aaa`.
+  - Changing the caller's buffer after `record_birth` does not change the stored genome.
+  - A second birth from a different parent keeps the first parent and origin time.
+  - Earlier records are still found correctly after enough births to grow the collections.
+  - After 17,576 genomes of one size, a new genome of that size fails and changes nothing.
+    A known genome of that size, and a new genome of another size, still succeed.
+  - `std.testing.checkAllAllocationFailures` passes for a short sequence of births.
+
+  Done when: all of this passes without creating a `Simulation`.
+
+- [ ] **G3. Deaths, replications, and census.** Goal: complete the genebank's bookkeeping.
+
+  Do:
+  1. `record_death` decrements `live_count`. The record stays after the count reaches 0,
+     so a genotype that reappears keeps its name.
+  2. `record_replication` increments the mother genotype's `replications`. If
+     `first_replication` is null, store the metrics; otherwise leave it alone.
+  3. Set `breeds_true` when an offspring's genome equals the mother's stored birth genome.
+     Because births are deduplicated, comparing the two IDs is enough. Once true, it
+     stays true.
+  4. `census` lists genotypes with living creatures, sorted with `genotype_id_less_than`. Map
+     iteration order is not a deterministic report order.
+
+  An unknown ID, or a death with a `live_count` of 0, is a bug in the caller. Assert it
+  instead of returning an error, so `kill` and `divide` gain no new failure after they
+  start changing state.
+
+  In/Out:
+
+  | Item | Inputs | Output / effect |
+  | --- | --- | --- |
+  | `record_death` | birth `GenotypeId` | none; `live_count` falls by 1 |
+  | `record_replication` | mother's `GenotypeId`, daughter's `GenotypeId`, `ReplicationMetrics` | none; updates the mother's record only |
+  | `census` | an allocator | sorted list of `CensusEntry` that the caller frees, or `OutOfMemory` |
+
+  Test:
+  - Birth, death, then rebirth of one genome: same name, `live_count` 1, `births` 2.
+  - The second replication does not replace the first one's metrics.
+  - A mutated daughter does not set `breeds_true`; an identical one does, and a later
+    mutated daughter does not clear it.
+  - The census omits extinct genotypes and is sorted when births arrive out of order.
+
+  Done when: a hand-written sequence of births, replications, and deaths gives the
+  expected census.
+
+- [ ] **G4. Connect it to the simulation.** Goal: every living creature has a birth
+  genotype, and the census always matches the population.
+
+  Do:
+  1. Add a `genebank` field to `Simulation`. `init` takes a host allocator, and a new
+     `deinit` releases the genebank. In `main`, the `std.process.Init` argument provides
+     one as `gpa`. Update the existing tests to pass `std.testing.allocator` and call
+     `deinit`.
+  2. Add `birth_genotype: GenotypeId` to `Creature`. Keep it separate from
+     `parent_genotype`, which is the mother's `birth_genotype`, or null when inoculated.
+  3. Add the two genebank errors to `SimulationError`. `divide` now returns
+     `SimulationError!void`, and `step` passes the error on with `try`. Rejected divisions
+     are still VM faults and return normally.
+  4. In `divide`, call the genebank between the last check and the first change:
+
+     ```text
+     run all existing checks, including "is a slot free?"    # without popping it
+     metrics  = mother's instructions_executed, errors, daughter_copies
+     genotype = try record_birth(daughter's cells, mother.birth_genotype, time)
+     pop the slot, create the daughter, and transfer ownership, as now
+     record_replication(mother.birth_genotype, genotype, metrics)
+     ```
+
+     Today the slot is popped as part of its check. Separate the two, or a genebank
+     failure loses the slot. Read `daughter_copies` before `divide` resets it.
+  5. In `inoculate`, check that the target cells are free before calling `record_birth`.
+     Otherwise a failed inoculation uses up a label, or a genebank failure leaves code
+     written in the soup.
+  6. In `kill`, call `record_death` after all validation and before clearing the slot.
+  7. At the end of `main`, print the census.
+
+  The daughter's genome is contiguous because allocations never wrap, so a slice of
+  `soup.memory` can be passed directly. Division runs before the same step's cosmic trial,
+  so that cosmic ray cannot affect the recorded genome.
+
+  If a host error stops a division, the mother keeps her daughter, and no slot, identity,
+  or ownership changes. The `divide` instruction itself has already executed, so the state
+  is safe to inspect and `deinit`, but continuing the run is not supported.
+
+  In/Out:
+
+  | Item | Inputs | Output / effect |
+  | --- | --- | --- |
+  | `Simulation.init` | simulation storage, host allocator | as now, plus an empty genebank |
+  | `Simulation.deinit` | the simulation | frees the genebank |
+  | `inoculate` | unchanged | unchanged, plus the genebank errors; sets `birth_genotype` |
+  | `divide` | unchanged | `SimulationError!void`; sets the daughter's `birth_genotype` and `parent_genotype` |
+  | `kill` | unchanged | unchanged; also counts the death |
+
+  Test:
+  - After each step of a run with births and reaping, the census total equals the number
+    of living creatures, and each entry equals the number of creatures holding that ID.
+  - With mutations off, two ancestor generations are all `0080aaa`, it breeds true, and
+    its first replication copied 80 cells. The inoculated creature has a null parent; its
+    daughters have `0080aaa`.
+  - Changing one daughter cell before `divide` gives `0080aab` with parent `0080aaa`.
+  - Changing a living creature's code does not change its genotype, and its death is
+    counted against its birth genotype.
+  - A new creature in a reused slot has its own genotype.
+  - Rejected divisions and inoculations leave the genebank unchanged.
+  - An allocation failure during `divide` or `inoculate` returns `OutOfMemory`, records no
+    VM error, and loses no slot or identity.
+  - Split and uninterrupted runs produce the same census, and the genebank does not change
+    the soup or generator compared with a run before this step.
+
+  Done when: `zig build test` passes without leaks, and `zig build run` prints a sorted
+  census.
+
+Left for later steps: the per-interval averages used by the final rate model (M6),
+per-birth history (Lineage), and size histograms and periodic reports (Phase 5). The paper
+also measures each genotype's second replication and its environment at the time of origin.
+Zierra records only the first replication; the environment is the fixed configuration,
+which the run metadata stores.
+
+Learning checkpoint: explain why `genome_to_genotype_idx` can borrow the genome slices but
+must not hold pointers into `genotypes`, and why `record_birth` must be the last step of
+`divide` that can fail.
+
+Useful Ziglings:
+[029_errdefer](../ziglings/exercises/029_errdefer.zig) (cleanup after a failure),
+[045_optionals](../ziglings/exercises/045_optionals.zig) (no parent, no replication yet),
+[052_slices](../ziglings/exercises/052_slices.zig) (borrowing a genome), and
+[096_memory_allocation](../ziglings/exercises/096_memory_allocation.zig) (owning a copy).
 
 #### Lineage (`src/persistence/lineage.zig`)
 
