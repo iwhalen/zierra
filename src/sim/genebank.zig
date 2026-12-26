@@ -60,7 +60,7 @@ pub const ReplicationMetrics = struct {
 };
 
 pub const CensusEntry = struct {
-    id: u64,
+    id: GenotypeId,
     live_count: u16,
 };
 
@@ -176,6 +176,27 @@ pub const Genebank = struct {
         if (mother_index == daughter_index) {
             mother_record.breeds_true = true;
         }
+    }
+
+    pub fn census(self: *const Self, allocator: std.mem.Allocator) GenebankError!std.ArrayList(CensusEntry) {
+        var out = std.ArrayList(CensusEntry).empty;
+        errdefer out.deinit(allocator);
+        for (self.genotypes.items) |genotype| {
+            if (genotype.live_count > 0) {
+                out.append(allocator, .{
+                    .id = genotype.id,
+                    .live_count = genotype.live_count,
+                }) catch return GenebankError.OutOfMemory;
+            }
+        }
+
+        std.sort.pdq(CensusEntry, out.items, {}, struct {
+            fn lessThan(_: void, lhs: CensusEntry, rhs: CensusEntry) bool {
+                return genotype_id_less_than(lhs.id, rhs.id);
+            }
+        }.lessThan);
+
+        return out;
     }
 };
 
@@ -975,4 +996,166 @@ test "record_replication sets breeds_true on an identical daughter and never cle
     try testing.expectEqual(0, mutant_record.replications);
     try testing.expect(!mutant_record.breeds_true);
     try testing.expectEqual(null, mutant_record.first_replication);
+}
+
+test "census returns an empty list for an empty genebank" {
+    var genebank: Genebank = undefined;
+    genebank.init(testing.allocator);
+    defer genebank.deinit();
+
+    var entries = try genebank.census(testing.allocator);
+    defer entries.deinit(testing.allocator);
+
+    try testing.expectEqual(0, entries.items.len);
+}
+
+test "census omits extinct genotypes and includes reborn ones" {
+    var genebank: Genebank = undefined;
+    genebank.init(testing.allocator);
+    defer genebank.deinit();
+
+    const g_a = [_]Instruction{ .nop_0, .nop_1, .inc_a };
+    const g_b = [_]Instruction{ .nop_0, .nop_1, .inc_b };
+    const g_c = [_]Instruction{ .nop_0, .nop_1, .inc_c };
+
+    const id_a = try genebank.record_birth(&g_a, null, 1);
+    _ = try genebank.record_birth(&g_a, id_a, 2);
+    const id_b = try genebank.record_birth(&g_b, id_a, 3);
+    const id_c = try genebank.record_birth(&g_c, id_a, 4);
+
+    // Make id_b extinct and kill then rebirth id_c.
+    genebank.record_death(id_b);
+    genebank.record_death(id_c);
+    _ = try genebank.record_birth(&g_c, id_a, 5);
+
+    {
+        var entries = try genebank.census(testing.allocator);
+        defer entries.deinit(testing.allocator);
+
+        const expected = [_]CensusEntry{
+            .{ .id = id_a, .live_count = 2 },
+            .{ .id = id_c, .live_count = 1 },
+        };
+        try testing.expectEqualSlices(CensusEntry, &expected, entries.items);
+    }
+
+    // Once every remaining creature dies, the census is empty.
+    genebank.record_death(id_a);
+    genebank.record_death(id_a);
+    genebank.record_death(id_c);
+
+    {
+        var entries = try genebank.census(testing.allocator);
+        defer entries.deinit(testing.allocator);
+
+        try testing.expectEqual(0, entries.items.len);
+    }
+}
+
+test "census sorts entries by genotype_id_less_than regardless of birth order" {
+    var genebank: Genebank = undefined;
+    genebank.init(testing.allocator);
+    defer genebank.deinit();
+
+    const g_10000: [10000]Instruction = @splat(.nop_0);
+    const g_9999: [9999]Instruction = @splat(.nop_0);
+    const g4_a = [_]Instruction{ .nop_0, .nop_1, .inc_a, .inc_b };
+    const g3_a = [_]Instruction{ .nop_0, .nop_1, .inc_a };
+    const g3_b = [_]Instruction{ .nop_0, .nop_1, .inc_b };
+    const g2_a = [_]Instruction{ .nop_0, .nop_1 };
+    const g2_b = [_]Instruction{ .nop_1, .nop_0 };
+
+    // Register sizes and codes out of sorted order.
+    const id_10000 = try genebank.record_birth(&g_10000, null, 1);
+    const id4_a = try genebank.record_birth(&g4_a, null, 2);
+    const id3_a = try genebank.record_birth(&g3_a, null, 3);
+    const id_9999 = try genebank.record_birth(&g_9999, null, 4);
+    const id2_a = try genebank.record_birth(&g2_a, null, 5);
+    const id3_b = try genebank.record_birth(&g3_b, null, 6);
+    const id2_b = try genebank.record_birth(&g2_b, null, 7);
+    _ = try genebank.record_birth(&g2_b, id2_b, 8);
+    _ = try genebank.record_birth(&g4_a, id4_a, 9);
+
+    var entries = try genebank.census(testing.allocator);
+    defer entries.deinit(testing.allocator);
+
+    const expected = [_]CensusEntry{
+        .{ .id = id2_a, .live_count = 1 },
+        .{ .id = id2_b, .live_count = 2 },
+        .{ .id = id3_a, .live_count = 1 },
+        .{ .id = id3_b, .live_count = 1 },
+        .{ .id = id4_a, .live_count = 2 },
+        .{ .id = id_9999, .live_count = 1 },
+        .{ .id = id_10000, .live_count = 1 },
+    };
+    try testing.expectEqualSlices(CensusEntry, &expected, entries.items);
+}
+
+test "census matches a sequence of births, replications, and deaths" {
+    var genebank: Genebank = undefined;
+    genebank.init(testing.allocator);
+    defer genebank.deinit();
+
+    const ancestor = [_]Instruction{ .nop_0, .nop_1, .inc_a, .divide };
+    const mutant_same_size = [_]Instruction{ .nop_0, .nop_1, .inc_b, .divide };
+    const parasite = [_]Instruction{ .nop_0, .nop_1 };
+
+    const ancestor_id = try genebank.record_birth(&ancestor, null, 0);
+
+    // Ancestor replicates faithfully twice.
+    const daughter1 = try genebank.record_birth(&ancestor, ancestor_id, 100);
+    genebank.record_replication(ancestor_id, daughter1, .{ .instructions = 100, .errors = 0, .copies = 4 });
+    const daughter2 = try genebank.record_birth(&ancestor, ancestor_id, 200);
+    genebank.record_replication(ancestor_id, daughter2, .{ .instructions = 100, .errors = 0, .copies = 4 });
+
+    // Ancestor produces a same-size mutant and a smaller parasite.
+    const mutant_id = try genebank.record_birth(&mutant_same_size, ancestor_id, 300);
+    genebank.record_replication(ancestor_id, mutant_id, .{ .instructions = 105, .errors = 1, .copies = 4 });
+    const parasite_id = try genebank.record_birth(&parasite, ancestor_id, 400);
+    genebank.record_replication(ancestor_id, parasite_id, .{ .instructions = 90, .errors = 2, .copies = 2 });
+
+    // Parasite reproduces once, mutant dies out, and one ancestor dies.
+    const parasite_child = try genebank.record_birth(&parasite, parasite_id, 500);
+    genebank.record_replication(parasite_id, parasite_child, .{ .instructions = 50, .errors = 0, .copies = 2 });
+    genebank.record_death(mutant_id);
+    genebank.record_death(ancestor_id);
+
+    const expected = [_]CensusEntry{
+        .{ .id = parasite_id, .live_count = 2 },
+        .{ .id = ancestor_id, .live_count = 2 },
+    };
+
+    // Calling census twice gives the same sorted result without mutating state.
+    for (0..2) |_| {
+        var entries = try genebank.census(testing.allocator);
+        defer entries.deinit(testing.allocator);
+
+        try testing.expectEqualSlices(CensusEntry, &expected, entries.items);
+    }
+}
+
+test "census leaks nothing on any allocation failure" {
+    var genebank: Genebank = undefined;
+    genebank.init(testing.allocator);
+    defer genebank.deinit();
+
+    // Populate enough living genotypes to force multiple ArrayList growths,
+    // plus a couple of extinct ones that should be skipped.
+    for (0..22) |i| {
+        const g = genome_from_index(i);
+        const id = try genebank.record_birth(&g, null, i);
+        if (i == 3 or i == 15) {
+            genebank.record_death(id);
+        }
+    }
+
+    const scenario = struct {
+        fn run(allocator: std.mem.Allocator, gb: *const Genebank) !void {
+            var entries = try gb.census(allocator);
+            defer entries.deinit(allocator);
+            try testing.expectEqual(20, entries.items.len);
+        }
+    }.run;
+
+    try testing.checkAllAllocationFailures(testing.allocator, scenario, .{&genebank});
 }
