@@ -19,4 +19,21 @@ pub fn main(init: std.process.Init) !void {
     _ = try simulation.run(20_000); // TEMP: Temporary max instructions in simulation run.
 
     std.debug.print("\nDone! Printing census...\n", .{});
+
+    var census = try genebank.census(init.gpa);
+    defer census.deinit(init.gpa);
+
+    std.debug.print("\n{s:<10} {s:>6}\n", .{ "Genotype", "Live" });
+    std.debug.print("{s:-<10} {s:->6}\n", .{ "", "" });
+
+    var total_live: usize = 0;
+    var id_buf: [8]u8 = undefined;
+    for (census.items) |entry| {
+        const id_str = std.fmt.bufPrint(&id_buf, "{f}", .{entry.id}) catch unreachable;
+        std.debug.print("{s:<10} {d:>6}\n", .{ id_str, entry.live_count });
+        total_live += entry.live_count;
+    }
+
+    std.debug.print("{s:-<10} {s:->6}\n", .{ "", "" });
+    std.debug.print("{s:<10} {d:>6} ({d} genotypes)\n", .{ "Total", total_live, census.items.len });
 }

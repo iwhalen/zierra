@@ -289,6 +289,8 @@ pub fn Simulation(comptime config: anytype) type {
 
             self.scheduler.remove(creature);
 
+            self.genebank.record_death(creature.birth_genotype);
+
             const slot_id = creature.slot_id;
             self.creatures[slot_id] = null;
             self.free_slots.appendAssumeCapacity(slot_id);
