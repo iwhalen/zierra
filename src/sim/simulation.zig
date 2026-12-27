@@ -642,6 +642,54 @@ fn simulationTestPopulation(sim: anytype) !void {
     }
 }
 
+fn simulationTestCensus(sim: anytype) !void {
+    var entries = try sim.genebank.census(std.testing.allocator);
+    defer entries.deinit(std.testing.allocator);
+
+    const matched = try std.testing.allocator.alloc(u16, entries.items.len);
+    defer std.testing.allocator.free(matched);
+    @memset(matched, 0);
+
+    var live_creatures: usize = 0;
+    for (&sim.creatures) |*maybe_creature| {
+        if (maybe_creature.*) |*creature| {
+            live_creatures += 1;
+            try std.testing.expect(sim.genebank.lookup_index(creature.birth_genotype) != null);
+            var found = false;
+            for (entries.items, 0..) |entry, idx| {
+                if (std.meta.eql(creature.birth_genotype, entry.id)) {
+                    matched[idx] += 1;
+                    found = true;
+                    break;
+                }
+            }
+            try std.testing.expect(found);
+        }
+    }
+
+    var census_total: usize = 0;
+    for (entries.items, 0..) |entry, i| {
+        try std.testing.expect(entry.live_count > 0);
+        if (i > 0) {
+            try std.testing.expect(genebank_module.genotype_id_less_than(entries.items[i - 1].id, entry.id));
+        }
+        try std.testing.expectEqual(matched[i], entry.live_count);
+        const record_index = sim.genebank.lookup_index(entry.id) orelse return error.TestExpectedEqual;
+        try std.testing.expectEqual(entry.live_count, sim.genebank.genotypes.items[record_index].live_count);
+        census_total += entry.live_count;
+    }
+
+    try std.testing.expectEqual(live_creatures, census_total);
+}
+
+fn simulationTestEqualCensus(a: *const Genebank, b: *const Genebank) !void {
+    var census_a = try a.census(std.testing.allocator);
+    defer census_a.deinit(std.testing.allocator);
+    var census_b = try b.census(std.testing.allocator);
+    defer census_b.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(genebank_module.CensusEntry, census_a.items, census_b.items);
+}
+
 fn simulationTestOrder(sim: anytype, comptime field: []const u8, expected: []const u16) !void {
     const actual = try simulationTestQueue(sim, field);
     for (expected, 0..) |id, i| try std.testing.expectEqual(@as(?u16, id), actual[i]);
@@ -908,6 +956,8 @@ test "simulation: split run budgets match one run with cosmic rays enabled" {
         try std.testing.expectEqual(a.rng.s, b.rng.s);
         try simulationTestPopulation(&a);
         try simulationTestPopulation(&b);
+        try simulationTestCensus(&a);
+        try simulationTestEqualCensus(&genebank_a, &genebank_b);
     }
 }
 
@@ -985,6 +1035,212 @@ test "simulation: inoculation resource exhaustion is atomic and identity never w
     const exhausted = try simulationTestSnapshot(&sim);
     try std.testing.expectError(error.OrganismIdExhausted, sim.inoculate(&.{.zero}, 1));
     try std.testing.expectEqualDeep(exhausted, try simulationTestSnapshot(&sim));
+    try simulationTestPopulation(&sim);
+}
+
+test "simulation: rejected inoculations leave the genebank unchanged and consume no labels" {
+    const existing_genome = [_]Instruction{ .zero, .inc_a };
+    const new_genome = [_]Instruction{ .inc_a, .inc_b };
+
+    // Invalid ranges and occupied targets.
+    {
+        var genebank: Genebank = undefined;
+        genebank.init(std.testing.allocator);
+        defer genebank.deinit();
+        var sim: TestSimulation = undefined;
+        sim.init(&genebank);
+
+        const existing_id = try sim.inoculate(&existing_genome, 5);
+        const existing_genotype = sim.creatures[existing_id].?.birth_genotype;
+        const record_before = genebank.genotypes.items[genebank.lookup_index(existing_genotype).?];
+
+        const attempts = [_]struct { code: []const Instruction, address: u16 }{
+            .{ .code = &.{}, .address = 0 },
+            .{ .code = &new_genome, .address = 16 },
+            .{ .code = &new_genome, .address = 15 },
+            // Overlaps occupied cell 5 after free cell 4.
+            .{ .code = &new_genome, .address = 4 },
+            // Already-registered genome overlapping occupied cell 5.
+            .{ .code = &existing_genome, .address = 4 },
+        };
+        for (attempts) |attempt| {
+            try std.testing.expectError(error.InoculationFailure, sim.inoculate(attempt.code, attempt.address));
+            try std.testing.expectEqual(@as(usize, 1), genebank.genotypes.items.len);
+            try std.testing.expectEqual(record_before, genebank.genotypes.items[genebank.lookup_index(existing_genotype).?]);
+            try simulationTestCensus(&sim);
+        }
+
+        // No label was consumed by the rejected new_genome attempts, so it still gets `aab`.
+        const later_slot = try sim.inoculate(&new_genome, 0);
+        try std.testing.expectEqual(creature_module.GenotypeId{ .size = 2, .code = "aab".* }, sim.creatures[later_slot].?.birth_genotype);
+        try simulationTestCensus(&sim);
+    }
+
+    // Resource exhaustion: NoFreeSlots and OrganismIdExhausted.
+    {
+        var genebank: Genebank = undefined;
+        genebank.init(std.testing.allocator);
+        defer genebank.deinit();
+        var sim: TestSimulation = undefined;
+        sim.init(&genebank);
+
+        const existing_slot = try sim.inoculate(&existing_genome, 0);
+        const existing_genotype = sim.creatures[existing_slot].?.birth_genotype;
+        const record_before = genebank.genotypes.items[genebank.lookup_index(existing_genotype).?];
+
+        sim.free_slots.items.len = 0;
+        try std.testing.expectError(error.NoFreeSlots, sim.inoculate(&new_genome, 4));
+        try std.testing.expectError(error.NoFreeSlots, sim.inoculate(&existing_genome, 4));
+        try std.testing.expectEqual(@as(usize, 1), genebank.genotypes.items.len);
+        try std.testing.expectEqual(record_before, genebank.genotypes.items[genebank.lookup_index(existing_genotype).?]);
+        try simulationTestCensus(&sim);
+
+        sim.free_slots.appendAssumeCapacity(1);
+        sim.next_organism_id = std.math.maxInt(u64);
+        try std.testing.expectError(error.OrganismIdExhausted, sim.inoculate(&new_genome, 4));
+        try std.testing.expectError(error.OrganismIdExhausted, sim.inoculate(&existing_genome, 4));
+        try std.testing.expectEqual(@as(usize, 1), genebank.genotypes.items.len);
+        try std.testing.expectEqual(record_before, genebank.genotypes.items[genebank.lookup_index(existing_genotype).?]);
+        try simulationTestCensus(&sim);
+
+        // Lifting the exhaustion still awards the next unused label `aab`.
+        sim.next_organism_id = 1;
+        const later_slot = try sim.inoculate(&new_genome, 4);
+        try std.testing.expectEqual(creature_module.GenotypeId{ .size = 2, .code = "aab".* }, sim.creatures[later_slot].?.birth_genotype);
+        try simulationTestCensus(&sim);
+    }
+}
+
+test "simulation: inoculate is atomic on genebank OutOfMemory without losing slot or identity" {
+    const candidate = [_]Instruction{ .inc_a, .inc_b, .inc_c };
+
+    // Case 1: fail at every allocation point of record_birth in an empty simulation.
+    {
+        var failures_tested: usize = 0;
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+                .fail_index = fail_index,
+            });
+            var genebank: Genebank = undefined;
+            genebank.init(failing.allocator());
+            defer genebank.deinit();
+            var sim: TestSimulation = undefined;
+            sim.init(&genebank);
+
+            const before = try simulationTestSnapshot(&sim);
+            if (sim.inoculate(&candidate, 2)) |slot| {
+                try std.testing.expectEqual(@as(u16, 0), slot);
+                try std.testing.expectEqual(creature_module.GenotypeId{ .size = 3, .code = "aaa".* }, sim.creatures[slot].?.birth_genotype);
+                try simulationTestPopulation(&sim);
+                try simulationTestCensus(&sim);
+                break;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                failures_tested += 1;
+
+                // Soup memory/owners, slots, identities, queues, and genebank are unchanged.
+                try std.testing.expectEqualDeep(before, try simulationTestSnapshot(&sim));
+                try std.testing.expectEqual(@as(usize, 0), genebank.genotypes.items.len);
+
+                // Retrying after lifting the failure gets slot 0, identity 0, and label `aaa`.
+                failing.fail_index = std.math.maxInt(usize);
+                const slot = try sim.inoculate(&candidate, 2);
+                try std.testing.expectEqual(@as(u16, 0), slot);
+                try std.testing.expectEqual(@as(u64, 0), sim.creatures[slot].?.organism_id);
+                try std.testing.expectEqual(creature_module.GenotypeId{ .size = 3, .code = "aaa".* }, sim.creatures[slot].?.birth_genotype);
+                try simulationTestPopulation(&sim);
+                try simulationTestCensus(&sim);
+            }
+        }
+        try std.testing.expect(failures_tested >= 4);
+    }
+
+    // Case 2: fail during a second inoculation while an earlier creature is already live.
+    {
+        var failures_tested: usize = 0;
+        var fail_offset: usize = 0;
+        while (true) : (fail_offset += 1) {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+            var genebank: Genebank = undefined;
+            genebank.init(failing.allocator());
+            defer genebank.deinit();
+            var sim: TestSimulation = undefined;
+            sim.init(&genebank);
+
+            const first_slot = try sim.inoculate(&.{ .nop_0, .nop_1 }, 0);
+            const before = try simulationTestSnapshot(&sim);
+            const first_record_before = genebank.genotypes.items[0];
+
+            failing.fail_index = failing.alloc_index + fail_offset;
+            if (sim.inoculate(&candidate, 6)) |slot| {
+                try std.testing.expectEqual(@as(u16, 1), slot);
+                try std.testing.expectEqual(creature_module.GenotypeId{ .size = 3, .code = "aaa".* }, sim.creatures[slot].?.birth_genotype);
+                try simulationTestPopulation(&sim);
+                try simulationTestCensus(&sim);
+                break;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                failures_tested += 1;
+
+                // No VM error on the existing creature, no state change, genebank untouched.
+                try std.testing.expectEqual(@as(u8, 0), sim.creatures[first_slot].?.cpu.fl);
+                try std.testing.expectEqual(@as(u32, 0), sim.creatures[first_slot].?.errors);
+                try std.testing.expectEqualDeep(before, try simulationTestSnapshot(&sim));
+                try std.testing.expectEqual(@as(usize, 1), genebank.genotypes.items.len);
+                try std.testing.expectEqual(first_record_before, genebank.genotypes.items[0]);
+
+                failing.fail_index = std.math.maxInt(usize);
+                const slot = try sim.inoculate(&candidate, 6);
+                try std.testing.expectEqual(@as(u16, 1), slot);
+                try std.testing.expectEqual(@as(u64, 1), sim.creatures[slot].?.organism_id);
+                try std.testing.expectEqual(creature_module.GenotypeId{ .size = 3, .code = "aaa".* }, sim.creatures[slot].?.birth_genotype);
+                try simulationTestPopulation(&sim);
+                try simulationTestCensus(&sim);
+            }
+        }
+        try std.testing.expect(failures_tested >= 2);
+    }
+}
+
+test "simulation: inoculate is atomic on GenotypeLabelsExhausted and still accepts known genomes" {
+    const genomeFromIndex = struct {
+        fn build(index: usize) [3]Instruction {
+            return .{
+                @enumFromInt(@as(u8, @intCast(index % 32))),
+                @enumFromInt(@as(u8, @intCast((index / 32) % 32))),
+                @enumFromInt(@as(u8, @intCast((index / 1024) % 32))),
+            };
+        }
+    }.build;
+
+    var genebank: Genebank = undefined;
+    genebank.init(std.testing.allocator);
+    defer genebank.deinit();
+    var sim: TestSimulation = undefined;
+    sim.init(&genebank);
+
+    const max_labels = 17576;
+    for (0..max_labels) |i| {
+        const g = genomeFromIndex(i);
+        _ = try genebank.record_birth(&g, null, i);
+    }
+
+    const before = try simulationTestSnapshot(&sim);
+    const overflow_genome = genomeFromIndex(max_labels);
+    try std.testing.expectError(error.GenotypeLabelsExhausted, sim.inoculate(&overflow_genome, 0));
+    try std.testing.expectEqualDeep(before, try simulationTestSnapshot(&sim));
+    try std.testing.expectEqual(@as(usize, max_labels), genebank.genotypes.items.len);
+
+    // An already-registered genome in the full size class still inoculates cleanly.
+    const known_genome = genomeFromIndex(0);
+    const slot = try sim.inoculate(&known_genome, 0);
+    const known_id = creature_module.GenotypeId{ .size = 3, .code = "aaa".* };
+    try std.testing.expectEqual(@as(u16, 0), slot);
+    try std.testing.expectEqual(known_id, sim.creatures[slot].?.birth_genotype);
+    try std.testing.expectEqual(null, sim.creatures[slot].?.parent_genotype);
+    try std.testing.expectEqual(@as(u16, 2), genebank.genotypes.items[genebank.lookup_index(known_id).?].live_count);
+    try std.testing.expectEqual(@as(u16, 2), genebank.genotypes.items[genebank.lookup_index(known_id).?].births);
     try simulationTestPopulation(&sim);
 }
 
@@ -1496,6 +1752,7 @@ test "simulation: death frees both allocations preserves code and handles curren
         const a = try sim.inoculate(&.{ .inc_a, .inc_b }, 0);
         const b = try sim.inoculate(&.{.zero}, 8);
         const victim = if (kill_current) a else b;
+        const victim_genotype = sim.creatures[victim].?.birth_genotype;
         sim.mal_request(3, &sim.creatures[victim].?);
         const memory = sim.soup.memory;
         sim.slice_remaining = 7;
@@ -1509,11 +1766,176 @@ test "simulation: death frees both allocations preserves code and handles curren
         try std.testing.expectEqual(next_identity, sim.next_organism_id);
         try std.testing.expectEqual(victim, sim.free_slots.getLast());
         const survivor = if (kill_current) b else a;
+        try std.testing.expectEqual(@as(u16, 0), genebank.genotypes.items[genebank.lookup_index(victim_genotype).?].live_count);
+        try std.testing.expectEqual(@as(u16, 1), genebank.genotypes.items[genebank.lookup_index(sim.creatures[survivor].?.birth_genotype).?].live_count);
         try simulationTestOrder(&sim, "slicer_node", &.{survivor});
         try simulationTestOrder(&sim, "reaper_node", &.{survivor});
         try std.testing.expectEqual(survivor, sim.scheduler.current_creature().?.slot_id);
         try simulationTestPopulation(&sim);
+        try simulationTestCensus(&sim);
     }
+}
+
+test "simulation: mutating a living creature's code does not change its genotype and death counts against birth genotype" {
+    var genebank: Genebank = undefined;
+    genebank.init(std.testing.allocator);
+    defer genebank.deinit();
+    var sim: TestSimulation = undefined;
+    sim.init(&genebank);
+
+    const genome_a = [_]Instruction{ .nop_0, .inc_a, .inc_b };
+    const genome_b = [_]Instruction{ .nop_1, .inc_a, .inc_b };
+    const unseen_genome = [_]Instruction{ .zero, .or1, .shl };
+
+    const slot_a = try sim.inoculate(&genome_a, 0);
+    const slot_b = try sim.inoculate(&genome_b, 6);
+    const id_a = creature_module.GenotypeId{ .size = 3, .code = "aaa".* };
+    const id_b = creature_module.GenotypeId{ .size = 3, .code = "aab".* };
+    try std.testing.expectEqual(id_a, sim.creatures[slot_a].?.birth_genotype);
+    try std.testing.expectEqual(id_b, sim.creatures[slot_b].?.birth_genotype);
+    try simulationTestCensus(&sim);
+
+    // Overwrite creature A's live memory with creature B's genome.
+    // A's birth genotype must stay 0003aaa and killing A must decrement 0003aaa, not 0003aab.
+    @memcpy(sim.soup.memory[0..3], &genome_b);
+    try std.testing.expectEqual(id_a, sim.creatures[slot_a].?.birth_genotype);
+    try std.testing.expectEqualSlices(Instruction, &genome_a, genebank.genotypes.items[genebank.lookup_index(id_a).?].genome);
+    try simulationTestCensus(&sim);
+
+    try sim.kill(&sim.creatures[slot_a].?);
+    try std.testing.expectEqual(@as(usize, 2), genebank.genotypes.items.len);
+    try std.testing.expectEqual(@as(u16, 0), genebank.genotypes.items[genebank.lookup_index(id_a).?].live_count);
+    try std.testing.expectEqual(@as(u16, 1), genebank.genotypes.items[genebank.lookup_index(id_a).?].births);
+    try std.testing.expectEqual(@as(u16, 1), genebank.genotypes.items[genebank.lookup_index(id_b).?].live_count);
+    try simulationTestCensus(&sim);
+
+    // Overwrite creature B's live memory with an unseen genome; killing B must decrement 0003aab
+    // and must not register the unseen genome.
+    @memcpy(sim.soup.memory[6..9], &unseen_genome);
+    try std.testing.expectEqual(id_b, sim.creatures[slot_b].?.birth_genotype);
+    try sim.kill(&sim.creatures[slot_b].?);
+    try std.testing.expectEqual(@as(usize, 2), genebank.genotypes.items.len);
+    try std.testing.expectEqual(@as(u16, 0), genebank.genotypes.items[genebank.lookup_index(id_b).?].live_count);
+    try simulationTestCensus(&sim);
+
+    // A later birth of genome A reuses its original name 0003aaa.
+    const reborn = try sim.inoculate(&genome_a, 0);
+    try std.testing.expectEqual(id_a, sim.creatures[reborn].?.birth_genotype);
+    try std.testing.expectEqual(@as(u16, 1), genebank.genotypes.items[genebank.lookup_index(id_a).?].live_count);
+    try std.testing.expectEqual(@as(u16, 2), genebank.genotypes.items[genebank.lookup_index(id_a).?].births);
+    try simulationTestCensus(&sim);
+}
+
+test "simulation: a new creature in a reused slot gets its own genotype" {
+    var genebank: Genebank = undefined;
+    genebank.init(std.testing.allocator);
+    defer genebank.deinit();
+    var sim: TestSimulation = undefined;
+    sim.init(&genebank);
+
+    const genome_a = [_]Instruction{ .nop_0, .inc_a };
+    const genome_b = [_]Instruction{ .nop_0, .inc_b };
+    const genome_c = [_]Instruction{ .nop_0, .inc_c };
+    const genome_d = [_]Instruction{ .nop_0, .dec_c };
+
+    const slot_a = try sim.inoculate(&genome_a, 0);
+    const slot_b = try sim.inoculate(&genome_b, 4);
+    const id_a = creature_module.GenotypeId{ .size = 2, .code = "aaa".* };
+    const id_b = creature_module.GenotypeId{ .size = 2, .code = "aab".* };
+    const id_c = creature_module.GenotypeId{ .size = 2, .code = "aac".* };
+    const id_d = creature_module.GenotypeId{ .size = 2, .code = "aad".* };
+
+    // Free slot_a and reuse it through inoculate with a distinct genome.
+    try sim.kill(&sim.creatures[slot_a].?);
+    const reused_inoc = try sim.inoculate(&genome_c, 0);
+    try std.testing.expectEqual(slot_a, reused_inoc);
+    try std.testing.expectEqual(id_c, sim.creatures[reused_inoc].?.birth_genotype);
+    try std.testing.expectEqual(null, sim.creatures[reused_inoc].?.parent_genotype);
+    try std.testing.expectEqual(@as(u16, 0), genebank.genotypes.items[genebank.lookup_index(id_a).?].live_count);
+    try std.testing.expectEqual(@as(u16, 1), genebank.genotypes.items[genebank.lookup_index(id_c).?].live_count);
+    try simulationTestCensus(&sim);
+
+    // Free slot_a again and reuse it through divide with another distinct genome.
+    try sim.kill(&sim.creatures[reused_inoc].?);
+    const mother = &sim.creatures[slot_b].?;
+    sim.mal_request(2, mother);
+    const alloc = mother.daughter_alloc.?;
+    @memcpy(sim.soup.memory[alloc.start .. alloc.start + alloc.len], &genome_d);
+    try sim.divide(mother);
+
+    const daughter = &sim.creatures[slot_a].?;
+    try std.testing.expectEqual(slot_a, daughter.slot_id);
+    try std.testing.expectEqual(id_d, daughter.birth_genotype);
+    try std.testing.expectEqual(@as(?creature_module.GenotypeId, id_b), daughter.parent_genotype);
+    try std.testing.expectEqual(@as(u16, 0), genebank.genotypes.items[genebank.lookup_index(id_a).?].live_count);
+    try std.testing.expectEqual(@as(u16, 0), genebank.genotypes.items[genebank.lookup_index(id_c).?].live_count);
+    try std.testing.expectEqual(@as(u16, 1), genebank.genotypes.items[genebank.lookup_index(id_d).?].live_count);
+    try simulationTestCensus(&sim);
+
+    // Killing the reused slot decrements its own birth genotype, not an earlier occupant's.
+    try sim.kill(daughter);
+    try std.testing.expectEqual(@as(u16, 0), genebank.genotypes.items[genebank.lookup_index(id_d).?].live_count);
+    try std.testing.expectEqual(@as(u16, 1), genebank.genotypes.items[genebank.lookup_index(id_b).?].live_count);
+    try simulationTestCensus(&sim);
+}
+
+test "simulation: changing one ancestor daughter cell before divide gives 0080aab with parent 0080aaa" {
+    const ancestor = @import("ancestor.zig").ancestor_genome;
+    const config = comptime blk: {
+        var config = simulation_test_config;
+        config.soup_size = 256;
+        config.reaper_threshold = 0.9;
+        config.min_creature_size = 12;
+        config.min_copied_fraction = 0.5;
+        break :blk config;
+    };
+    var genebank: Genebank = undefined;
+    genebank.init(std.testing.allocator);
+    defer genebank.deinit();
+    var sim: Simulation(config) = undefined;
+    sim.init(&genebank);
+
+    const mother_slot = try sim.inoculate(&ancestor, 0);
+    const mother = &sim.creatures[mother_slot].?;
+    const ancestor_id = creature_module.GenotypeId{ .size = 80, .code = "aaa".* };
+    const mutant_id = creature_module.GenotypeId{ .size = 80, .code = "aab".* };
+    try std.testing.expectEqual(ancestor_id, mother.birth_genotype);
+    try std.testing.expectEqual(null, mother.parent_genotype);
+
+    sim.mal_request(80, mother);
+    const alloc = mother.daughter_alloc.?;
+    var mutated = ancestor;
+    mutated[0] = if (ancestor[0] == .nop_0) .nop_1 else .nop_0;
+    @memcpy(sim.soup.memory[alloc.start .. alloc.start + alloc.len], &mutated);
+    mother.daughter_copies = 80;
+
+    const child_slot = sim.free_slots.getLast();
+    try sim.divide(mother);
+
+    const child = &sim.creatures[child_slot].?;
+    try std.testing.expectEqual(mutant_id, child.birth_genotype);
+    try std.testing.expectEqual(@as(?creature_module.GenotypeId, ancestor_id), child.parent_genotype);
+
+    const mother_record = genebank.genotypes.items[genebank.lookup_index(ancestor_id).?];
+    try std.testing.expectEqual(@as(u16, 1), mother_record.live_count);
+    try std.testing.expectEqual(@as(u16, 1), mother_record.replications);
+    try std.testing.expect(!mother_record.breeds_true);
+    try std.testing.expectEqual(@as(u16, 80), mother_record.first_replication.?.copies);
+
+    const mutant_record = genebank.genotypes.items[genebank.lookup_index(mutant_id).?];
+    try std.testing.expectEqualSlices(Instruction, &mutated, mutant_record.genome);
+    try std.testing.expectEqual(@as(?creature_module.GenotypeId, ancestor_id), mutant_record.parent);
+    try std.testing.expectEqual(@as(u16, 1), mutant_record.live_count);
+    try std.testing.expectEqual(@as(u16, 1), mutant_record.births);
+
+    var entries = try genebank.census(std.testing.allocator);
+    defer entries.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(genebank_module.CensusEntry, &.{
+        .{ .id = ancestor_id, .live_count = 1 },
+        .{ .id = mutant_id, .live_count = 1 },
+    }, entries.items);
+    try simulationTestPopulation(&sim);
+    try simulationTestCensus(&sim);
 }
 
 test "simulation: invalid deaths validate all memory before changing state" {
@@ -1539,12 +1961,14 @@ test "simulation: invalid deaths validate all memory before changing state" {
             .foreign_daughter => sim.soup.owner[4] = 7,
         }
         const before = try simulationTestSnapshot(&sim);
+        const record_before = genebank.genotypes.items[genebank.lookup_index(victim.birth_genotype).?];
         const expected_error = switch (case) {
             .foreign_mother, .foreign_daughter => error.PermissionError,
             else => error.InvalidAllocation,
         };
         try std.testing.expectError(expected_error, sim.kill(victim));
         try std.testing.expectEqualDeep(before, try simulationTestSnapshot(&sim));
+        try std.testing.expectEqual(record_before, genebank.genotypes.items[genebank.lookup_index(victim.birth_genotype).?]);
     }
 }
 
@@ -1567,14 +1991,19 @@ test "simulation: death rejects detached inactive and out of range creature poin
         .origin_time = 0,
     };
     const before = try simulationTestSnapshot(&sim);
+    const record_before = genebank.genotypes.items[0];
     try std.testing.expectError(error.PermissionError, sim.kill(&detached));
     try std.testing.expectEqualDeep(before, try simulationTestSnapshot(&sim));
+    try std.testing.expectEqual(record_before, genebank.genotypes.items[0]);
     detached.slot_id = 1;
     try std.testing.expectError(error.InvalidAllocation, sim.kill(&detached));
     try std.testing.expectEqualDeep(before, try simulationTestSnapshot(&sim));
+    try std.testing.expectEqual(record_before, genebank.genotypes.items[0]);
     detached.slot_id = 16;
     try std.testing.expectError(error.InvalidAllocation, sim.kill(&detached));
     try std.testing.expectEqualDeep(before, try simulationTestSnapshot(&sim));
+    try std.testing.expectEqual(record_before, genebank.genotypes.items[0]);
+    try simulationTestCensus(&sim);
 }
 
 test "simulation: CPU faults and lifecycle failures count once and next success clears flag" {
@@ -1870,6 +2299,8 @@ test "simulation: split run budgets match one run with copy errors enabled" {
         try std.testing.expectEqual(a.rng.s, b.rng.s);
         try simulationTestPopulation(&a);
         try simulationTestPopulation(&b);
+        try simulationTestCensus(&a);
+        try simulationTestEqualCensus(&genebank_a, &genebank_b);
     }
 }
 
@@ -2016,6 +2447,8 @@ test "simulation: split run budgets match one run with flaws enabled" {
         try std.testing.expectEqual(a.rng.s, b.rng.s);
         try simulationTestPopulation(&a);
         try simulationTestPopulation(&b);
+        try simulationTestCensus(&a);
+        try simulationTestEqualCensus(&genebank_a, &genebank_b);
     }
 }
 
@@ -2121,6 +2554,7 @@ test "simulation: reaping waits for boundary removes multiple victims and repair
     try simulationTestOrder(&sim, "slicer_node", &.{3});
     try simulationTestOrder(&sim, "reaper_node", &.{3});
     try simulationTestPopulation(&sim);
+    try simulationTestCensus(&sim);
 }
 
 test "simulation: singleton extinction empties queues and counts the final instruction" {
@@ -2143,6 +2577,7 @@ test "simulation: singleton extinction empties queues and counts the final instr
     try std.testing.expectEqual(@as(u64, 0), sim.slice_remaining);
     try std.testing.expectEqualSlices(Instruction, &memory, &sim.soup.memory);
     try simulationTestPopulation(&sim);
+    try simulationTestCensus(&sim);
     const extinct = try simulationTestSnapshot(&sim);
     try std.testing.expect(!try sim.step());
     try std.testing.expectEqual(@as(u64, 0), try sim.run(20));
@@ -2235,12 +2670,15 @@ test "simulation: split run budgets preserve partial slices births and reaping b
         try std.testing.expectEqual(first, try b.run(first));
         try std.testing.expectEqual(second, try b.run(second));
         try std.testing.expectEqualDeep(try simulationTestSnapshot(&a), try simulationTestSnapshot(&b));
+        try simulationTestEqualCensus(&genebank_a, &genebank_b);
         // Continue both after the interrupted boundary as well.
         try std.testing.expectEqual(@as(u64, 3), try a.run(3));
         try std.testing.expectEqual(@as(u64, 3), try b.run(3));
         try std.testing.expectEqualDeep(try simulationTestSnapshot(&a), try simulationTestSnapshot(&b));
         try simulationTestPopulation(&a);
         try simulationTestPopulation(&b);
+        try simulationTestCensus(&a);
+        try simulationTestEqualCensus(&genebank_a, &genebank_b);
     }
 }
 
@@ -2354,10 +2792,210 @@ fn simulationTestAncestorReplication(comptime min_creature_size: u16, comptime m
     try std.testing.expectEqualSlices(Instruction, &genome, sim.soup.memory[0..80]);
     try std.testing.expectEqual(@as(usize, 1), genebank.genotypes.items.len);
     const ancestor_record = genebank.genotypes.items[genebank.lookup_index(ancestor_genotype).?];
+    try std.testing.expectEqual(@as(u16, @intCast(sim.next_organism_id)), ancestor_record.live_count);
+    try std.testing.expectEqual(@as(u16, @intCast(sim.next_organism_id)), ancestor_record.births);
     try std.testing.expect(ancestor_record.breeds_true);
     try std.testing.expect(ancestor_record.first_replication != null);
     try std.testing.expectEqual(@as(u16, 80), ancestor_record.first_replication.?.copies);
     try std.testing.expectEqual(@as(u32, 0), ancestor_record.first_replication.?.errors);
+    try simulationTestCensus(&sim);
+}
+
+test "simulation: census matches living creatures after every step with births and reaping" {
+    const ancestor = @import("ancestor.zig").ancestor_genome;
+    const config = comptime blk: {
+        var config = simulation_test_config;
+        config.soup_size = 512;
+        config.stack_depth = 10;
+        config.search_limit = 300;
+        config.reaper_threshold = 0.8;
+        config.cosmic_rate = 2000;
+        config.copy_error_rate = 200;
+        config.flaw_rate = 3.0;
+        config.min_creature_size = 12;
+        config.min_copied_fraction = 0.5;
+        break :blk withDerivedFlawInterval(config);
+    };
+    var genebank: Genebank = undefined;
+    genebank.init(std.testing.allocator);
+    defer genebank.deinit();
+    var sim: Simulation(config) = undefined;
+    sim.init(&genebank);
+
+    try simulationTestCensus(&sim);
+    _ = try sim.inoculate(&ancestor, 0);
+    try simulationTestCensus(&sim);
+
+    var births: usize = 0;
+    var deaths: usize = 0;
+    var prev_live: usize = 1;
+    var prev_next_id = sim.next_organism_id;
+
+    for (0..6_000) |_| {
+        if (!try sim.step()) break;
+
+        try simulationTestPopulation(&sim);
+        try simulationTestCensus(&sim);
+
+        const new_births = sim.next_organism_id - prev_next_id;
+        births += @intCast(new_births);
+        prev_next_id = sim.next_organism_id;
+
+        const current_live = sim.creatures.len - sim.free_slots.items.len;
+        const expected_without_deaths = prev_live + @as(usize, @intCast(new_births));
+        if (current_live < expected_without_deaths) {
+            deaths += expected_without_deaths - current_live;
+        }
+        prev_live = current_live;
+    }
+
+    // Confirm the run actually exercised births, reaping deaths, and multiple genotypes.
+    try std.testing.expect(births >= 4);
+    try std.testing.expect(deaths >= 2);
+    try std.testing.expect(genebank.genotypes.items.len >= 2);
+}
+
+test "simulation: split and uninterrupted runs with births, mutations, and reaping produce the same census" {
+    const ancestor = @import("ancestor.zig").ancestor_genome;
+    const config = comptime blk: {
+        var config = simulation_test_config;
+        config.soup_size = 512;
+        config.stack_depth = 10;
+        config.search_limit = 300;
+        config.reaper_threshold = 0.8;
+        config.cosmic_rate = 2000;
+        config.copy_error_rate = 200;
+        config.flaw_rate = 3.0;
+        config.min_creature_size = 12;
+        config.min_copied_fraction = 0.5;
+        break :blk withDerivedFlawInterval(config);
+    };
+    const total: u64 = 5_000;
+    for ([_]u64{ 0, 1, 850, 2_500, 4_999, total }) |first| {
+        var genebank_a: Genebank = undefined;
+        genebank_a.init(std.testing.allocator);
+        defer genebank_a.deinit();
+        var genebank_b: Genebank = undefined;
+        genebank_b.init(std.testing.allocator);
+        defer genebank_b.deinit();
+        var a: Simulation(config) = undefined;
+        var b: Simulation(config) = undefined;
+        a.init(&genebank_a);
+        b.init(&genebank_b);
+        _ = try a.inoculate(&ancestor, 0);
+        _ = try b.inoculate(&ancestor, 0);
+
+        const whole = try a.run(total);
+        const head = try b.run(first);
+        const tail = try b.run(total - first);
+
+        try std.testing.expectEqual(whole, head + tail);
+        try std.testing.expectEqualDeep(try simulationTestSnapshot(&a), try simulationTestSnapshot(&b));
+        try std.testing.expectEqual(a.rng.s, b.rng.s);
+        try simulationTestPopulation(&a);
+        try simulationTestPopulation(&b);
+        try simulationTestCensus(&a);
+        try simulationTestEqualCensus(&genebank_a, &genebank_b);
+        // Verify the run exercised multiple genotypes and reaping.
+        try std.testing.expect(a.next_organism_id > 4);
+        try std.testing.expect(genebank_a.genotypes.items.len >= 2);
+        try std.testing.expect(a.creatures.len - a.free_slots.items.len < a.next_organism_id);
+    }
+}
+
+test "simulation: genebank tracking and census do not alter soup memory or generator state" {
+    const ancestor = @import("ancestor.zig").ancestor_genome;
+
+    // Part 1: with mutations off, inoculate, divide, kill, and census never advance the RNG.
+    {
+        var genebank: Genebank = undefined;
+        genebank.init(std.testing.allocator);
+        defer genebank.deinit();
+        var sim: TestSimulation = undefined;
+        sim.init(&genebank);
+
+        var expected_rng = std.Random.Xoshiro256.init(simulation_test_config.rng_seed);
+        for (0..simulation_test_config.soup_size) |_| _ = expected_rng.next();
+        try std.testing.expectEqual(expected_rng.s, sim.rng.s);
+
+        const mother_slot = try sim.inoculate(&.{ .nop_0, .inc_a }, 0);
+        try std.testing.expectEqual(expected_rng.s, sim.rng.s);
+
+        const mother = &sim.creatures[mother_slot].?;
+        sim.mal_request(2, mother);
+        const memory_before_divide = sim.soup.memory;
+        const child_slot = sim.free_slots.getLast();
+        try sim.divide(mother);
+        try std.testing.expectEqual(expected_rng.s, sim.rng.s);
+        try std.testing.expectEqualSlices(Instruction, &memory_before_divide, &sim.soup.memory);
+
+        var entries = try genebank.census(std.testing.allocator);
+        defer entries.deinit(std.testing.allocator);
+        try std.testing.expectEqual(expected_rng.s, sim.rng.s);
+        try std.testing.expectEqualSlices(Instruction, &memory_before_divide, &sim.soup.memory);
+
+        try sim.kill(&sim.creatures[child_slot].?);
+        try std.testing.expectEqual(expected_rng.s, sim.rng.s);
+        try std.testing.expectEqualSlices(Instruction, &memory_before_divide, &sim.soup.memory);
+    }
+
+    // Part 2: with mutations, births, and reaping active, different genebank state (pre-seeded
+    // records and per-step census reads) produces the exact same soup, ownership, and RNG state.
+    {
+        const config = comptime blk: {
+            var config = simulation_test_config;
+            config.soup_size = 512;
+            config.stack_depth = 10;
+            config.search_limit = 300;
+            config.reaper_threshold = 0.8;
+            config.cosmic_rate = 2000;
+            config.copy_error_rate = 200;
+            config.flaw_rate = 3.0;
+            config.min_creature_size = 12;
+            config.min_copied_fraction = 0.5;
+            break :blk withDerivedFlawInterval(config);
+        };
+        var genebank_a: Genebank = undefined;
+        genebank_a.init(std.testing.allocator);
+        defer genebank_a.deinit();
+        var genebank_b: Genebank = undefined;
+        genebank_b.init(std.testing.allocator);
+        defer genebank_b.deinit();
+
+        // Pre-seed genebank_b with unrelated genotypes and the ancestor so its hash tables
+        // and code assignments differ from genebank_a throughout the run.
+        const decoy = [_]Instruction{.nop_1} ** 80;
+        _ = try genebank_b.record_birth(&decoy, null, 0);
+        _ = try genebank_b.record_birth(&ancestor, null, 0);
+
+        var a: Simulation(config) = undefined;
+        var b: Simulation(config) = undefined;
+        a.init(&genebank_a);
+        b.init(&genebank_b);
+        _ = try a.inoculate(&ancestor, 0);
+        _ = try b.inoculate(&ancestor, 0);
+
+        // Confirm their birth genotype labels actually differ (0080aaa vs 0080aab).
+        try std.testing.expect(!std.meta.eql(a.creatures[0].?.birth_genotype, b.creatures[0].?.birth_genotype));
+
+        for (0..4_000) |_| {
+            const stepped_a = try a.step();
+            const stepped_b = try b.step();
+            try std.testing.expectEqual(stepped_a, stepped_b);
+            var entries = try genebank_b.census(std.testing.allocator);
+            entries.deinit(std.testing.allocator);
+            if (!stepped_a) break;
+        }
+
+        try std.testing.expectEqualSlices(Instruction, &a.soup.memory, &b.soup.memory);
+        try std.testing.expectEqualSlices(?u16, &a.soup.owner, &b.soup.owner);
+        try std.testing.expectEqual(a.rng.s, b.rng.s);
+        try std.testing.expectEqual(a.instructions_executed, b.instructions_executed);
+        try std.testing.expectEqual(a.next_organism_id, b.next_organism_id);
+        try std.testing.expectEqual(a.occupied_cells, b.occupied_cells);
+        try std.testing.expectEqual(a.slice_remaining, b.slice_remaining);
+        try std.testing.expect(a.next_organism_id > 4);
+    }
 }
 
 // Both birth checks enabled, with room for a mother and a daughter without reaping.
