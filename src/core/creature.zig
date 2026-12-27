@@ -22,6 +22,7 @@ pub fn Creature(comptime CpuType: type) type {
         instructions_executed: u64 = 0,
         instructions_copied: u64 = 0,
 
+        birth_genotype: GenotypeId,
         parent_genotype: ?GenotypeId,
         origin_time: u64,
 

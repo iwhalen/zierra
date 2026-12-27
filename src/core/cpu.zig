@@ -519,6 +519,7 @@ fn test_creature(comptime stack_depth: u16, comptime search_limit: u16) Creature
         .cpu = CPU(stack_depth, search_limit){},
         .mother_alloc = .{ .start = 0, .len = 1 },
         .daughter_alloc = null,
+        .birth_genotype = .{ .size = 1, .code = "aaa".* },
         .parent_genotype = null,
         .origin_time = 0,
     };

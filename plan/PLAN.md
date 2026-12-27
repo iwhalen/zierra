@@ -954,7 +954,9 @@ Rules that apply to every step:
   the paper names a genotype only after it replicates twice, with at least one identical
   offspring.
 - **Ownership.** Genomes outlive creatures and can accumulate beyond the fixed pool's
-  capacity, so the genebank uses a host allocator and owns a copy of each genome.
+  capacity, so the genebank uses a host allocator and owns a copy of each genome. The
+  caller owns the `Genebank` and lends a pointer (`*Genebank`) to `Simulation`, so
+  `Simulation` itself manages no host allocations and needs no `deinit`.
 - **Errors.** Running out of memory or labels is a host error that stops the run, not a
   VM fault. It never sets `fl` or increments a creature's errors.
 - **Boundaries.** `genebank.zig` takes instruction slices and plain values. It does not
@@ -1068,7 +1070,7 @@ reports            --> census() / get(id)
 
   Done when: all of this passes without creating a `Simulation`.
 
-- [ ] **G3. Deaths, replications, and census.** Goal: complete the genebank's bookkeeping.
+- [x] **G3. Deaths, replications, and census.** Goal: complete the genebank's bookkeeping.
 
   Do:
   1. `record_death` saturating-decrements `live_count` (clamping at 0). The record stays
@@ -1107,10 +1109,14 @@ reports            --> census() / get(id)
   genotype, and the census always matches the population.
 
   Do:
-  1. Add a `genebank` field to `Simulation`. `init` takes a host allocator, and a new
-     `deinit` releases the genebank. In `main`, the `std.process.Init` argument provides
-     one as `gpa`. Update the existing tests to pass `std.testing.allocator` and call
-     `deinit`.
+  1. Add a `genebank: *Genebank` field to `Simulation`, and have `init` accept an
+     already-initialized `*Genebank` instead of a host allocator. The caller owns the
+     genebank's lifetime (keeping it at a stable address and calling `genebank.deinit()`),
+     so `Simulation` itself needs no `deinit`. Export `Genebank` from `src/root.zig`.
+     In `main`, initialize a `Genebank` using `init.gpa` (with `defer genebank.deinit()`)
+     and pass `&genebank` to `simulation.init`. Update the existing tests to initialize a
+     `Genebank` with `std.testing.allocator`, defer its `deinit`, and pass `&genebank` to
+     `init`.
   2. Add `birth_genotype: GenotypeId` to `Creature`. Keep it separate from
      `parent_genotype`, which is the mother's `birth_genotype`, or null when inoculated.
   3. Add the two genebank errors to `SimulationError`. `divide` now returns
@@ -1140,14 +1146,14 @@ reports            --> census() / get(id)
 
   If a host error stops a division, the mother keeps her daughter, and no slot, identity,
   or ownership changes. The `divide` instruction itself has already executed, so the state
-  is safe to inspect and `deinit`, but continuing the run is not supported.
+  is safe to inspect (and the caller can still `deinit` the genebank cleanly), but
+  continuing the run is not supported.
 
   In/Out:
 
   | Item | Inputs | Output / effect |
   | --- | --- | --- |
-  | `Simulation.init` | simulation storage, host allocator | as now, plus an empty genebank |
-  | `Simulation.deinit` | the simulation | frees the genebank |
+  | `Simulation.init` | simulation storage, initialized `*Genebank` | as now, plus stores the borrowed genebank pointer |
   | `inoculate` | unchanged | unchanged, plus the genebank errors; sets `birth_genotype` |
   | `divide` | unchanged | `SimulationError!void`; sets the daughter's `birth_genotype` and `parent_genotype` |
   | `kill` | unchanged | unchanged; also counts the death |
@@ -1287,8 +1293,8 @@ and error cleanup before adding resumable state.
 - [ ] Preserve slicer order/current position and `slice_remaining`, reaper order,
   exact `free_slots.items` order, next organism identity, the simulation RNG state and
   rate/countdown state, genebank/statistics, and event/observation sequencing state.
-- [ ] Load into final storage and rebuild queue links, buffer references, and lookup
-  structures. Validate opcode values, ranges, owners, identities, queue membership,
+- [ ] Load into final storage and rebuild queue links, buffer references, genebank
+  pointer, and lookup structures. Validate opcode values, ranges, owners, identities, queue membership,
   stack bounds, and configuration compatibility before exposing the instance.
   Release partially constructed state on failure.
 - [ ] Write through a temporary file and replace the checkpoint after successful
@@ -1452,7 +1458,7 @@ runs, and structural invariants for larger runs.
 | Identity | Reusable `slot_id: u16` plus persistent `organism_id: u64` | Fast ownership checks and unambiguous lineage |
 | Queues | Separate intrusive slicer/reaper nodes | Constant-time linking with explicit lifetime rules |
 | RNG | One `Xoshiro256` field in `Simulation`, seeded with `rng_seed`; fills the soup, then supplies all mutation draws (M2) | Reproducible, with one state to save (Tierra's implementation also uses a single generator); classes share a sequence, so tests compare runs rather than fixed outputs |
-| Genebank (planned) | Owned instruction sequences and birth-genotype identity | Stable history despite soup changes and slot reuse |
+| Genebank | Caller-owned, borrowed by `Simulation` via `*Genebank`; owns instruction sequences and birth-genotype identity | Stable history despite soup changes and slot reuse, while keeping `Simulation` free of host allocations |
 | Persistence (planned) | Synchronous buffered output; data-only versioned checkpoints | Explicit ownership, error handling, and deterministic continuation |
 | Display (planned) | Optional C integration, read-only views on the simulation thread | Headless core remains usable without notcurses |
 | Mutation/CPU boundary (planned) | Copy errors via an `ExecResult.copied` outcome handled by the simulation; flaws via a `flaw_source` passed into the CPU | Keeps the CPU pure and all after-instruction randomness in `Simulation.step`; only flaws, which change a result mid-instruction, need injection |

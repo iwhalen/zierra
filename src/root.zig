@@ -1,13 +1,14 @@
 const std = @import("std");
 pub const config = @import("config.zig");
 pub const Simulation = @import("sim/simulation.zig").Simulation;
+pub const Genebank = @import("sim/genebank.zig").Genebank;
 pub const ancestor_genome = @import("sim/ancestor.zig").ancestor_genome;
 
 test {
     _ = Simulation;
+    _ = Genebank;
     _ = config;
     _ = @import("sim/mutation.zig");
-    _ = @import("sim/genebank.zig");
 }
 
 /// Prints each validated configuration value to stderr for debugging.

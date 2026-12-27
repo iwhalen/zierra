@@ -55,8 +55,8 @@ pub const Genotype = struct {
 
 pub const ReplicationMetrics = struct {
     instructions: u64,
-    errors: u64,
-    copies: u64,
+    errors: u32,
+    copies: u16,
 };
 
 pub const CensusEntry = struct {
